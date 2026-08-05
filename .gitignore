@@ -1,0 +1,18 @@
+# Reference, test, and user-supplied images
+clorbaseline/
+samples/
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.tif
+*.tiff
+
+# Generated database; recreate it from local reference photos
+color_database.json
+
+# Python runtime files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
