@@ -48,7 +48,7 @@ def database_needs_rebuild(database: dict | None) -> bool:
     sources = standard_source_files()
     if not sources:
         return False
-    if database is None or database.get("schema_version") != 2 or not DATABASE_PATH.exists():
+    if database is None or database.get("schema_version") != 3 or not DATABASE_PATH.exists():
         return True
     source_names = {path.name for path in sources if path.suffix.lower() in IMAGE_SUFFIXES}
     database_names = {record["source"] for record in database.get("references", [])}
@@ -106,7 +106,7 @@ class ColourGradeApp(tk.Tk):
         header.pack(fill="x")
         header.pack_propagate(False)
         tk.Label(header, text="顏色段判斷", font=("Microsoft JhengHei UI", 24, "bold"), bg="#123b55", fg="white").pack(anchor="w", padx=30, pady=(12, 0))
-        tk.Label(header, text="已連接 goldenbaseline；選擇樣品照片即可比對你建立的標準。", font=("Microsoft JhengHei UI", 11), bg="#123b55", fg="#d9eaf2").pack(anchor="w", padx=38, pady=(1, 0))
+        tk.Label(header, text="以樣品自己上下兩塊的色差對照標準色差刻度，樣品顏色不必和標準相同。", font=("Microsoft JhengHei UI", 11), bg="#123b55", fg="#d9eaf2").pack(anchor="w", padx=38, pady=(1, 0))
 
         controls = tk.Frame(self, bg="white", height=74, highlightbackground="#d8e0e5", highlightthickness=1)
         controls.pack(side="bottom", fill="x")
@@ -129,7 +129,7 @@ class ColourGradeApp(tk.Tk):
         tk.Label(left, text="待測樣品", font=("Microsoft JhengHei UI", 14, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=20, pady=(16, 0))
         self.preview_label = tk.Label(left, text="尚未選擇照片\n\n請按下方按鈕開始判斷", justify="center", font=("Microsoft JhengHei UI", 16), fg="#60717d", bg="white")
         self.preview_label.pack(fill="both", expand=True, padx=16, pady=12)
-        tk.Label(left, text="綠框：新樣品實際量測區域", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 12))
+        tk.Label(left, text="綠框：樣品上半量測區域　橘框：樣品下半量測區域", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 12))
 
         result_panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
         result_panel.grid(row=0, column=1, sticky="nsew", padx=(0, 12))
@@ -138,14 +138,17 @@ class ColourGradeApp(tk.Tk):
         self.grade_label.pack(anchor="w", padx=20)
         self.block_label = tk.Label(result_panel, text="", font=("Microsoft JhengHei UI", 16, "bold"), bg="white", fg="#146c94")
         self.block_label.pack(anchor="w", padx=22)
-        self.swatch = tk.Frame(result_panel, bg="#ffffff", height=42, width=138, highlightbackground="#c5ced4", highlightthickness=1)
+        self.swatch = tk.Frame(result_panel, bg="#ffffff", height=68, width=180, highlightbackground="#c5ced4", highlightthickness=1)
         self.swatch.pack(anchor="w", padx=22, pady=(8, 0))
         self.swatch.pack_propagate(False)
-        self.swatch_text = tk.Label(self.swatch, text="", bg="#ffffff", fg="#253946", font=("Consolas", 11, "bold"))
-        self.swatch_text.pack(fill="both", expand=True)
+        self.swatch_rows = {}
+        for position in ("upper", "lower"):
+            row = tk.Label(self.swatch, text="", bg="#ffffff", fg="#253946", font=("Consolas", 10, "bold"), anchor="w", padx=8)
+            row.pack(fill="both", expand=True)
+            self.swatch_rows[position] = row
         self.status_label = tk.Label(result_panel, text="選擇照片後顯示結果", font=("Microsoft JhengHei UI", 11), bg="white", fg="#60717d", justify="left", wraplength=280)
         self.status_label.pack(anchor="w", padx=22, pady=(7, 8))
-        tk.Label(result_panel, text="標準色段（點選色塊查看數值）", font=("Microsoft JhengHei UI", 9, "bold"), bg="white", fg="#50636f").pack(anchor="w", padx=22, pady=(2, 0))
+        tk.Label(result_panel, text="標準色段（點選色塊查看該組色差與數值）", font=("Microsoft JhengHei UI", 9, "bold"), bg="white", fg="#50636f").pack(anchor="w", padx=22, pady=(2, 0))
         self.scale_canvas = tk.Canvas(result_panel, height=122, bg="white", highlightthickness=0, cursor="hand2")
         self.scale_canvas.pack(fill="x", padx=14)
         self.scale_canvas.bind("<Configure>", lambda _event: self.draw_grade_scale(self.current_scale))
@@ -167,7 +170,7 @@ class ColourGradeApp(tk.Tk):
         self.standard_preview_label.pack(fill="both", expand=True, padx=14, pady=8)
         self.standard_info_label = tk.Label(standard_panel, text="紅框會標出目前選取的標準色塊", font=("Microsoft JhengHei UI", 10), bg="white", fg="#5c6973", justify="left", wraplength=330)
         self.standard_info_label.pack(anchor="w", padx=20, pady=(0, 12))
-        self.after_idle(lambda: self.draw_grade_scale(None))
+        self.after_idle(lambda: self.draw_grade_scale(self.current_scale))
 
     def choose_image(self) -> None:
         path = filedialog.askopenfilename(
@@ -185,7 +188,7 @@ class ColourGradeApp(tk.Tk):
         try:
             self.build_database()
             self.database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
-            messagebox.showinfo("完成", "已分別量測每張標準圖的上半與下半色塊。")
+            messagebox.showinfo("完成", "已重新量測每張標準圖的上下色塊，並更新各組的色差刻度。")
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showerror("更新失敗", str(exc))
 
@@ -209,20 +212,26 @@ class ColourGradeApp(tk.Tk):
         try:
             result = classify_image(path, DATABASE_PATH)
             self.database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
-            self.show_preview(path)
+            self.show_preview(path, result)
             self.show_result(result)
         except Exception as exc:
             messagebox.showerror("無法分析照片", f"{path.name}\n\n{exc}")
 
-    def show_preview(self, path: Path) -> None:
+    def show_preview(self, path: Path, result: dict) -> None:
         image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError("無法讀取此圖片")
         preview = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
         width, height = preview.size
-        x1, y1, x2, y2 = self.database["roi"]
         draw = ImageDraw.Draw(preview)
-        draw.rectangle((round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)), outline="#20b86a", width=max(3, min(width, height) // 180))
+        outlines = {"upper": "#20b86a", "lower": "#f0a31a"}
+        for block in result["blocks"]:
+            x1, y1, x2, y2 = block["roi"]
+            draw.rectangle(
+                (round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)),
+                outline=outlines[block["position"]],
+                width=max(3, min(width, height) // 180),
+            )
         preview.thumbnail((610, 545), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
@@ -230,31 +239,52 @@ class ColourGradeApp(tk.Tk):
     def show_result(self, result: dict) -> None:
         confidence_map = {
             "high": ("結果明確", "#16834e"),
-            "medium": ("可判斷，但接近另一色塊", "#a66c00"),
-            "low": ("與多個色塊接近，建議重新拍攝確認", "#b34a39"),
+            "medium": ("可判斷，但接近相鄰色段", "#a66c00"),
+            "low": ("與多個色段接近，建議重新拍攝確認", "#b34a39"),
+        }
+        out_of_range_map = {
+            "below": "樣品色差小於整條標準刻度，實際等級可能優於 5",
+            "above": "樣品色差大於整條標準刻度，實際等級可能低於 1",
         }
         confidence_text, colour = confidence_map[result["confidence"]]
+        if result["out_of_range"]:
+            confidence_text = out_of_range_map[result["out_of_range"]]
+        if result["weak_boundary"]:
+            confidence_text = "找不到明顯的上下分界：可能樣品本來就沒有色差，也可能照片沒有拍成上下兩塊，請確認"
         self.grade_label.configure(text=result["grade"])
-        self.block_label.configure(text=f"{result['block_position_name']}色塊")
-        swatch_colour = result["standard_hex"]
-        swatch_rgb = result["standard_rgb"]
-        text_colour = "#ffffff" if sum(swatch_rgb) / 3 < 135 else "#172630"
-        self.swatch.configure(bg=swatch_colour)
-        self.swatch_text.configure(text=swatch_colour, bg=swatch_colour, fg=text_colour)
+        self.block_label.configure(text=f"樣品色差 ΔE00 {result['sample_delta_e']:.2f}")
+        for block in result["blocks"]:
+            row = self.swatch_rows[block["position"]]
+            text_colour = "#ffffff" if sum(block["rgb"]) / 3 < 135 else "#172630"
+            row.configure(
+                text=f"{block['position_name']}　{block['hex']}",
+                bg=block["hex"],
+                fg=text_colour,
+            )
         self.status_label.configure(text=confidence_text, fg=colour)
         self.current_result = result
-        self.selected_standard = (result["grade"], result["block_position"])
+        self.selected_standard = (result["grade"], "upper")
         self.draw_grade_scale(result["scale"])
-        self.show_standard_selection(result["grade"], result["block_position"], matched=True)
+        self.show_standard_selection(result["grade"], "upper", matched=True)
         details = [
-            f"樣品 RGB：{', '.join(map(str, result['sample_rgb']))}",
-            f"樣品 HEX：{result['sample_hex']}",
-            f"與標準色塊差距：ΔE {result['delta_e']:.2f}",
+            f"樣品上下色差：ΔE00 {result['sample_delta_e']:.2f}",
+            f"標準 {result['grade']} 色差：ΔE00 {result['standard_delta_e']:.2f}",
+            f"與標準刻度差距：{result['delta_gap']:.2f}",
         ]
+        details.extend(
+            f"樣品{block['position_name']}：RGB {', '.join(map(str, block['rgb']))}　{block['hex']}"
+            for block in result["blocks"]
+        )
         if result["boundary_candidate"]:
-            details.append(f"另一個接近結果：{result['boundary_candidate']}")
-        details.append("\n最接近的三個標準色塊：")
-        details.extend(f"{item['match_label']}　ΔE {item['delta_e']:.2f}" for item in result["nearest"][:3])
+            details.append(f"另一個接近色段：{result['boundary_candidate']}")
+        details.append("\n色差最接近的三個色段：")
+        details.extend(
+            f"{item['label']}　標準 ΔE00 {item['standard_delta_e']:.2f}（差距 {item['gap']:.2f}）"
+            for item in result["nearest"][:3]
+        )
+        colour_check = result["colour_check"]
+        details.append(f"\n樣品顏色最接近：{colour_check['match_label']}（ΔE00 {colour_check['delta_e']:.2f}）")
+        details.append("此項僅供拍攝檢查，不影響判斷結果。")
         self.detail_label.configure(text="\n".join(details))
 
     def show_standard_selection(self, label: str, position: str, matched: bool = False) -> None:
@@ -299,6 +329,7 @@ class ColourGradeApp(tk.Tk):
         self.standard_info_label.configure(text=(
             f"檔案：{record['source']}\n"
             f"紅框：目前選取區域\n"
+            f"本組上下色差：ΔE00 {record['pair_delta_e']:.2f}（判斷刻度）\n"
             f"Lab：{', '.join(f'{value:.2f}' for value in selected_block['lab'])}\n"
             f"ROI：{', '.join(f'{value:.3f}' for value in selected_block['roi'])}"
         ))
@@ -328,11 +359,7 @@ class ColourGradeApp(tk.Tk):
                 y1 = top + row * cell_height
                 y2 = y1 + cell_height
                 selected = self.selected_standard == (record["label"], block["position"])
-                result_match = bool(
-                    self.current_result
-                    and self.current_result["grade"] == record["label"]
-                    and self.current_result["block_position"] == block["position"]
-                )
+                result_match = bool(self.current_result and self.current_result["grade"] == record["label"])
                 outline = "#e34f32" if selected else "#ffffff" if result_match else "#d8e0e5"
                 line_width = 4 if selected else 3 if result_match else 1
                 self.scale_canvas.create_rectangle(x1, y1, x2, y2, fill=block["hex"], outline=outline, width=line_width)
@@ -360,11 +387,7 @@ class ColourGradeApp(tk.Tk):
         for x1, y1, x2, y2, label, position in self.scale_hitboxes:
             if x1 <= event.x <= x2 and y1 <= event.y <= y2:
                 self.selected_standard = (label, position)
-                matched = bool(
-                    self.current_result
-                    and self.current_result["grade"] == label
-                    and self.current_result["block_position"] == position
-                )
+                matched = bool(self.current_result and self.current_result["grade"] == label)
                 self.draw_grade_scale(self.current_scale)
                 self.show_standard_selection(label, position, matched=matched)
                 return

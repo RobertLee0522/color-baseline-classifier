@@ -69,6 +69,67 @@ def lab_measurement(image: np.ndarray, roi: tuple[float, float, float, float]) -
     return median, mad, int(clean.shape[0])
 
 
+def delta_e_2000(lab1: np.ndarray | list[float], lab2: np.ndarray | list[float]) -> float:
+    """CIEDE2000 colour difference between two CIE Lab points.
+
+    CIE76 (plain Euclidean Lab distance) is not perceptually uniform, so the same
+    numeric difference means different things in the blue, dark and saturated
+    regions. Grading compares differences measured on different colours, so the
+    metric has to be comparable across hues.
+    """
+    l1, a1, b1 = (float(value) for value in lab1)
+    l2, a2, b2 = (float(value) for value in lab2)
+
+    c1 = np.hypot(a1, b1)
+    c2 = np.hypot(a2, b2)
+    c_mean = (c1 + c2) / 2
+    g = 0.5 * (1 - np.sqrt(c_mean**7 / (c_mean**7 + 25.0**7))) if c_mean > 0 else 0.0
+    a1p, a2p = (1 + g) * a1, (1 + g) * a2
+    c1p, c2p = np.hypot(a1p, b1), np.hypot(a2p, b2)
+
+    h1p = np.degrees(np.arctan2(b1, a1p)) % 360 if (a1p or b1) else 0.0
+    h2p = np.degrees(np.arctan2(b2, a2p)) % 360 if (a2p or b2) else 0.0
+
+    delta_lp = l2 - l1
+    delta_cp = c2p - c1p
+    if c1p * c2p == 0:
+        delta_hp = 0.0
+    else:
+        delta_hp = h2p - h1p
+        delta_hp -= 360 * round(delta_hp / 360)
+    delta_big_hp = 2 * np.sqrt(c1p * c2p) * np.sin(np.radians(delta_hp / 2))
+
+    lp_mean = (l1 + l2) / 2
+    cp_mean = (c1p + c2p) / 2
+    if c1p * c2p == 0:
+        hp_mean = h1p + h2p
+    elif abs(h1p - h2p) <= 180:
+        hp_mean = (h1p + h2p) / 2
+    elif h1p + h2p < 360:
+        hp_mean = (h1p + h2p + 360) / 2
+    else:
+        hp_mean = (h1p + h2p - 360) / 2
+
+    t = (
+        1
+        - 0.17 * np.cos(np.radians(hp_mean - 30))
+        + 0.24 * np.cos(np.radians(2 * hp_mean))
+        + 0.32 * np.cos(np.radians(3 * hp_mean + 6))
+        - 0.20 * np.cos(np.radians(4 * hp_mean - 63))
+    )
+    s_l = 1 + (0.015 * (lp_mean - 50) ** 2) / np.sqrt(20 + (lp_mean - 50) ** 2)
+    s_c = 1 + 0.045 * cp_mean
+    s_h = 1 + 0.015 * cp_mean * t
+    r_t = -2 * np.sqrt(cp_mean**7 / (cp_mean**7 + 25.0**7)) * np.sin(
+        np.radians(60 * np.exp(-(((hp_mean - 275) / 25) ** 2)))
+    ) if cp_mean > 0 else 0.0
+
+    term_l = delta_lp / s_l
+    term_c = delta_cp / s_c
+    term_h = delta_big_hp / s_h
+    return float(np.sqrt(term_l**2 + term_c**2 + term_h**2 + r_t * term_c * term_h))
+
+
 def lab_to_rgb(lab: np.ndarray | list[float]) -> list[int]:
     """Convert one OpenCV CIE Lab colour point to an 8-bit sRGB triplet."""
     lab_pixel = np.asarray(lab, dtype=np.float32).reshape(1, 1, 3)
@@ -158,6 +219,20 @@ def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], 
     }
 
 
+def measure_pair(
+    image: np.ndarray,
+    rois: dict[str, tuple[float, float, float, float]],
+) -> tuple[list[dict], float]:
+    """Measure the upper/lower blocks and the CIEDE2000 difference between them.
+
+    That difference is the quantity a grade actually describes, and unlike an
+    absolute colour it stays meaningful when the sample is a different colour
+    from the reference cards.
+    """
+    blocks = [measurement_dict(image, rois[position], position) for position in ("upper", "lower")]
+    return blocks, delta_e_2000(blocks[0]["lab"], blocks[1]["lab"])
+
+
 def make_record(
     path: Path,
     sample_roi: tuple[float, float, float, float],
@@ -167,14 +242,16 @@ def make_record(
     detected_split_y, split_score, detected_rois = standard_block_rois(image, sample_roi)
     rois = configured_rois or detected_rois
     split_y = (rois["upper"][3] + rois["lower"][1]) / 2 if configured_rois else detected_split_y
+    blocks, pair_delta_e = measure_pair(image, rois)
     return {
         "label": path.stem,
         "value": grade_value(path.stem),
         "source": path.name,
         "split_y": round(split_y, 6),
-        "split_delta_e": round(split_score, 4),
+        "split_score": round(split_score, 4),
+        "pair_delta_e": round(pair_delta_e, 4),
         "roi_source": "manual" if configured_rois else "automatic",
-        "blocks": [measurement_dict(image, rois[position], position) for position in ("upper", "lower")],
+        "blocks": blocks,
     }
 
 
@@ -197,7 +274,7 @@ def save_standard_preview(path: Path, record: dict) -> None:
     upper, lower = record["blocks"]
     font_scale = max(0.65, width / 1750)
     thickness = max(2, width // 750)
-    cv2.putText(canvas, f"STANDARD GROUP {record['label']}   |   split Y: {record['split_y']:.3f}", (24, height + 38), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
+    cv2.putText(canvas, f"STANDARD GROUP {record['label']}   |   split Y: {record['split_y']:.3f}   |   PAIR dE00: {record['pair_delta_e']:.2f}", (24, height + 38), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
     upper_text = f"UPPER RGB({upper['rgb'][0]}, {upper['rgb'][1]}, {upper['rgb'][2]}) {upper['hex']}   Lab {upper['lab'][0]:.2f}, {upper['lab'][1]:.2f}, {upper['lab'][2]:.2f}"
     lower_text = f"LOWER RGB({lower['rgb'][0]}, {lower['rgb'][1]}, {lower['rgb'][2]}) {lower['hex']}   Lab {lower['lab'][0]:.2f}, {lower['lab'][1]:.2f}, {lower['lab'][2]:.2f}"
     cv2.putText(canvas, upper_text, (24, height + 82), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
@@ -216,13 +293,14 @@ def build_database(args: argparse.Namespace) -> int:
     roi_config = load_roi_config(source)
     records = [make_record(path, args.roi, roi_config.get(path.name)) for path in paths]
     database = {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "colour_space": "CIE Lab (D65 / sRGB image conversion)",
-        "comparison": "CIE76 Delta E",
+        "comparison": "CIEDE2000 Delta E between the upper and lower block of each pair",
         "roi": list(args.roi),
         "standard_method": {
             "description": "Use saved manual ROIs when available; otherwise detect each reference image's horizontal boundary and measure upper/lower blocks separately.",
+            "grading_quantity": "Each group stores pair_delta_e, the CIEDE2000 difference between its own two blocks. A sample is graded by how closely its own pair difference matches those, so grading does not require the sample to be the same colour as the reference cards.",
             "manual_config": ROI_CONFIG_FILENAME,
             "boundary_search_y": [0.40, 0.62],
             "boundary_gap": 0.012,
@@ -232,7 +310,7 @@ def build_database(args: argparse.Namespace) -> int:
         "capture_protocol": {
             "required": [
                 "Use the same camera, lens distance, lighting, exposure and white balance as the reference photos.",
-                "Place a single new sample so it fully covers the centre ROI.",
+                "Photograph the sample as two blocks in one frame, laid out like the reference cards.",
                 "For absolute colour accuracy, include a calibrated grey card or colour checker in every image.",
             ],
             "note": "Without calibrated capture, results are repeatable photo-based grades, not laboratory colour measurements.",
@@ -263,96 +341,120 @@ def build_database(args: argparse.Namespace) -> int:
         "3. 避開分界後，分別量測上半與下半色塊並保存兩組 Lab。\n"
         "4. preview_*.png 會畫出兩個量測框，只供檢查，不會納入標準色。\n"
         "5. 每區排除距初始 Lab 中位數最遠的 15% 像素，再取中位數。\n"
-        "6. 新樣品會與所有群組的上下色塊逐一計算 Delta E。\n",
+        "6. 每組會算出上下色塊之間的 CIEDE2000 色差（pair_delta_e），這才是色段刻度。\n"
+        "7. 新樣品同樣拍成上下兩塊，用它自己的色差去對這條刻度，因此樣品顏色不必和標準相同。\n",
         encoding="utf-8",
     )
     print(f"Created {output} with {len(records)} groups and {len(records) * 2} colour blocks.")
     for record in records:
-        upper, lower = record["blocks"]
-        print(f"  {record['label']:>4} [{record['roi_source']}]: upper {upper['lab']} | lower {lower['lab']}")
+        print(f"  {record['label']:>4} [{record['roi_source']}]: pair dE00 {record['pair_delta_e']:.3f}")
     return 0
 
 
+def nearest_standard_block(lab: list[float], references: list[dict]) -> dict:
+    """Closest absolute standard colour; a capture sanity check, not the grade."""
+    matches = (
+        {
+            "label": reference["label"],
+            "position": block["position"],
+            "match_label": f"{reference['label']}／{block['position_name']}",
+            "delta_e": delta_e_2000(lab, block["lab"]),
+        }
+        for reference in references
+        for block in reference["blocks"]
+    )
+    closest = min(matches, key=lambda item: item["delta_e"])
+    return {**closest, "delta_e": round(closest["delta_e"], 3)}
+
+
 def classify_image(image_path: Path, database_path: Path) -> dict:
-    """Compare one central sample colour with every standard upper/lower block."""
+    """Grade one two-block sample by its own colour difference, not its colour.
+
+    The sample's upper/lower CIEDE2000 difference is placed on the scale formed
+    by the reference groups' own pair differences, so a sample of any colour can
+    be graded against the same standards.
+    """
     database = json.loads(database_path.read_text(encoding="utf-8"))
-    if database.get("schema_version") != 2:
+    if database.get("schema_version") != 3:
         raise ValueError("Colour database is outdated; rebuild it from goldenbaseline")
     roi = tuple(database["roi"])
     image = read_image(image_path)
-    lab, mad, pixels = lab_measurement(image, roi)
-    sample_rgb = lab_to_rgb(lab)
-    candidates = []
-    for reference in database["references"]:
-        for block in reference["blocks"]:
-            distance = float(np.linalg.norm(lab - np.asarray(block["lab"], dtype=float)))
-            match_label = f"{reference['label']}／{block['position_name']}"
-            candidates.append({
+    try:
+        _, split_score, rois = standard_block_rois(image, roi)
+    except ValueError as exc:
+        raise ValueError(f"Sample photo must show two colour blocks like the reference cards: {exc}") from exc
+    blocks, sample_delta_e = measure_pair(image, rois)
+
+    candidates = sorted(
+        (
+            {
                 "label": reference["label"],
                 "value": reference["value"],
-                "position": block["position"],
-                "position_name": block["position_name"],
-                "match_label": match_label,
-                "delta_e": distance,
-            })
-    candidates.sort(key=lambda item: item["delta_e"])
+                "standard_delta_e": reference["pair_delta_e"],
+                "gap": abs(sample_delta_e - reference["pair_delta_e"]),
+            }
+            for reference in database["references"]
+        ),
+        key=lambda item: item["gap"],
+    )
     best = candidates[0]
     second = candidates[1] if len(candidates) > 1 else None
-    group_candidates = {}
-    for candidate in candidates:
-        current = group_candidates.get(candidate["label"])
-        if current is None or candidate["delta_e"] < current["delta_e"]:
-            group_candidates[candidate["label"]] = candidate
-    nearest_groups = sorted(group_candidates.values(), key=lambda item: item["delta_e"])
-    first_group = nearest_groups[0]
-    second_group = nearest_groups[1] if len(nearest_groups) > 1 else first_group
-    distance_sum = first_group["delta_e"] + second_group["delta_e"]
-    if distance_sum <= 1e-9:
-        estimated_value = (first_group["value"] + second_group["value"]) / 2
+
+    scale_points = sorted(database["references"], key=lambda item: item["pair_delta_e"])
+    scale_deltas = [reference["pair_delta_e"] for reference in scale_points]
+    scale_values = [reference["value"] for reference in scale_points]
+    estimated_value = float(np.interp(sample_delta_e, scale_deltas, scale_values))
+    index = int(np.searchsorted(scale_deltas, sample_delta_e))
+    bracket = sorted(
+        (scale_points[min(max(index - 1, 0), len(scale_points) - 1)], scale_points[min(index, len(scale_points) - 1)]),
+        key=lambda item: item["value"],
+    )
+
+    if sample_delta_e < scale_deltas[0] - 1.0:
+        out_of_range = "below"
+    elif sample_delta_e > scale_deltas[-1] + 1.0:
+        out_of_range = "above"
     else:
-        estimated_value = (
-            first_group["value"] * second_group["delta_e"]
-            + second_group["value"] * first_group["delta_e"]
-        ) / distance_sum
-    lower_group, upper_group = sorted((first_group, second_group), key=lambda item: item["value"])
-    separation = (second["delta_e"] - best["delta_e"]) if second else float("inf")
-    confidence = "high" if separation >= 2.0 else "medium" if separation >= 0.7 else "low"
+        out_of_range = None
+
+    # A photo with no boundary at all and a photo of a flawless sample both look
+    # flat, so this cannot be resolved from the image; report the ambiguity
+    # instead of erroring out on a legitimate top-grade sample. The weakest
+    # reference card sets the floor for what a real boundary looks like here.
+    weakest_reference = min(reference["split_score"] for reference in database["references"])
+    weak_boundary = split_score < 0.5 * weakest_reference
+
+    separation = (second["gap"] - best["gap"]) if second else float("inf")
+    if out_of_range or weak_boundary:
+        confidence = "low"
+    else:
+        confidence = "high" if separation >= 1.0 else "medium" if separation >= 0.35 else "low"
+
     return {
         "image": str(image_path),
         "grade": best["label"],
-        "block_position": best["position"],
-        "block_position_name": best["position_name"],
-        "match_label": best["match_label"],
-        "sample_rgb": sample_rgb,
-        "sample_hex": rgb_to_hex(sample_rgb),
-        "standard_rgb": next(
-            block["rgb"]
-            for reference in database["references"] if reference["label"] == best["label"]
-            for block in reference["blocks"] if block["position"] == best["position"]
-        ),
-        "standard_hex": next(
-            block["hex"]
-            for reference in database["references"] if reference["label"] == best["label"]
-            for block in reference["blocks"] if block["position"] == best["position"]
-        ),
-        "delta_e": round(best["delta_e"], 3),
+        "sample_delta_e": round(sample_delta_e, 3),
+        "standard_delta_e": round(best["standard_delta_e"], 3),
+        "delta_gap": round(best["gap"], 3),
+        "split_score": round(split_score, 4),
         "confidence": confidence,
-        "boundary_candidate": second["match_label"] if second and confidence != "high" else None,
+        "out_of_range": out_of_range,
+        "weak_boundary": weak_boundary,
+        "boundary_candidate": second["label"] if second and confidence != "high" else None,
         "scale": {
-            "estimated_value": round(float(estimated_value), 3),
-            "lower_label": lower_group["label"],
-            "lower_value": lower_group["value"],
-            "upper_label": upper_group["label"],
-            "upper_value": upper_group["value"],
-            "closest_group": first_group["label"],
-            "closest_group_delta_e": round(first_group["delta_e"], 3),
-            "second_group": second_group["label"],
-            "second_group_delta_e": round(second_group["delta_e"], 3),
+            "estimated_value": round(estimated_value, 3),
+            "lower_label": bracket[0]["label"],
+            "lower_value": bracket[0]["value"],
+            "upper_label": bracket[1]["label"],
+            "upper_value": bracket[1]["value"],
+            "closest_group": best["label"],
+            "closest_group_gap": round(best["gap"], 3),
+            "second_group": second["label"] if second else best["label"],
+            "second_group_gap": round(second["gap"], 3) if second else round(best["gap"], 3),
         },
-        "measured_lab": [round(float(value), 4) for value in lab],
-        "lab_mad": [round(float(value), 4) for value in mad],
-        "sampled_pixels": pixels,
-        "nearest": [{**item, "delta_e": round(item["delta_e"], 3)} for item in candidates[:5]],
+        "blocks": blocks,
+        "colour_check": nearest_standard_block(blocks[0]["lab"], database["references"]),
+        "nearest": [{**item, "gap": round(item["gap"], 3)} for item in candidates[:5]],
     }
 
 
@@ -361,11 +463,18 @@ def classify(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"Result: {result['match_label']} | Delta E {result['delta_e']:.3f} | confidence: {result['confidence']}")
-        if result["boundary_candidate"]:
+        scale = result["scale"]
+        print(f"Result: group {result['grade']} | estimated {scale['estimated_value']:.2f} | confidence: {result['confidence']}")
+        print(f"Sample pair dE00 {result['sample_delta_e']:.3f} vs standard {result['standard_delta_e']:.3f} (gap {result['delta_gap']:.3f})")
+        if result["weak_boundary"]:
+            print("No clear boundary between the two blocks: either the sample really has no colour difference, or the photo is not laid out like the reference cards")
+        if result["out_of_range"]:
+            print(f"Sample difference falls {result['out_of_range']} the whole reference scale")
+        elif result["boundary_candidate"]:
             print(f"Near boundary with: {result['boundary_candidate']}")
-        print("Measured Lab: " + ", ".join(f"{number:.2f}" for number in result["measured_lab"]))
-        print("Nearest: " + ", ".join(f"{item['match_label']} (Delta E {item['delta_e']:.2f})" for item in result["nearest"]))
+        for block in result["blocks"]:
+            print(f"  {block['position']:>5}: RGB {block['rgb']} {block['hex']} | Lab " + ", ".join(f"{number:.2f}" for number in block["lab"]))
+        print("Nearest: " + ", ".join(f"{item['label']} (gap {item['gap']:.2f})" for item in result["nearest"]))
     return 0
 
 
@@ -377,7 +486,7 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--database", default="color_database.json", help="Output database path")
     build.add_argument("--roi", type=parse_roi, default=DEFAULT_ROI, help="Central working area as x1,y1,x2,y2 fractions")
     build.set_defaults(func=build_database)
-    query = commands.add_parser("classify", help="Classify one new single-colour sample photo")
+    query = commands.add_parser("classify", help="Grade one new two-block sample photo by its own colour difference")
     query.add_argument("image", help="Sample image path")
     query.add_argument("--database", default="color_database.json", help="Database path")
     query.add_argument("--json", action="store_true", help="Print structured JSON result")
