@@ -15,7 +15,6 @@ color_database.json
 
 # Local convenience launcher (kept in the project but not versioned)
 start_color_ui.bat
-start_baseline_editor.bat
 
 # Python runtime files
 __pycache__/

@@ -34,13 +34,15 @@ CANVAS_HEIGHT = 590
 MIN_ROI_SIZE = 0.025
 
 
-class BaselineEditor(tk.Tk):
-    def __init__(self) -> None:
-        super().__init__()
+class BaselineEditor(tk.Toplevel):
+    def __init__(self, master: tk.Misc, on_database_rebuilt=None) -> None:
+        super().__init__(master)
+        self.on_database_rebuilt = on_database_rebuilt
         self.title("標準品量測框設定")
         self.geometry("1180x760")
         self.minsize(1000, 680)
         self.configure(bg="#f4f6f8")
+        self.transient(master)
 
         self.files = sorted(
             (
@@ -285,6 +287,8 @@ class BaselineEditor(tk.Tk):
             build_database(argparse.Namespace(
                 references=str(REFERENCE_DIR), database=str(DATABASE_PATH), roi=DEFAULT_ROI
             ))
+            if self.on_database_rebuilt:
+                self.on_database_rebuilt()
             messagebox.showinfo("完成", "已使用手動量測框重新建立標準資料庫與預覽圖。")
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showerror("重建失敗", str(exc))
@@ -293,13 +297,3 @@ class BaselineEditor(tk.Tk):
         if self.dirty and not messagebox.askyesno("尚未儲存", "框選範圍尚未儲存，仍要關閉嗎？"):
             return
         self.destroy()
-
-
-def main() -> int:
-    app = BaselineEditor()
-    app.mainloop()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
