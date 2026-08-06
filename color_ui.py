@@ -61,10 +61,12 @@ class ColourGradeApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("顏色段判斷")
-        self.geometry("1120x760")
-        self.minsize(900, 620)
+        self.geometry("1320x820")
+        self.minsize(1180, 720)
         self.configure(bg="#f4f6f8")
         self.preview_image: ImageTk.PhotoImage | None = None
+        self.standard_preview_image: ImageTk.PhotoImage | None = None
+        self.current_scale: dict | None = None
         self.database = self.ensure_database()
         self.create_layout()
 
@@ -89,51 +91,72 @@ class ColourGradeApp(tk.Tk):
     def create_layout(self) -> None:
         style = ttk.Style(self)
         style.theme_use("clam")
-        style.configure("Primary.TButton", font=("Microsoft JhengHei UI", 14, "bold"), padding=(22, 13), background="#146c94", foreground="white")
+        style.configure("Primary.TButton", font=("Microsoft JhengHei UI", 13, "bold"), padding=(24, 12), background="#146c94", foreground="white")
         style.map("Primary.TButton", background=[("active", "#0d5272")])
-        style.configure("Secondary.TButton", font=("Microsoft JhengHei UI", 10), padding=(12, 8))
+        style.configure("Secondary.TButton", font=("Microsoft JhengHei UI", 11), padding=(18, 10))
 
-        header = tk.Frame(self, bg="#123b55", height=98)
+        header = tk.Frame(self, bg="#123b55", height=88)
         header.pack(fill="x")
         header.pack_propagate(False)
-        tk.Label(header, text="顏色段判斷", font=("Microsoft JhengHei UI", 25, "bold"), bg="#123b55", fg="white").pack(anchor="w", padx=36, pady=(18, 0))
+        tk.Label(header, text="顏色段判斷", font=("Microsoft JhengHei UI", 24, "bold"), bg="#123b55", fg="white").pack(anchor="w", padx=30, pady=(12, 0))
         tk.Label(header, text="已連接 goldenbaseline；選擇樣品照片即可比對你建立的標準。", font=("Microsoft JhengHei UI", 11), bg="#123b55", fg="#d9eaf2").pack(anchor="w", padx=38, pady=(1, 0))
 
+        controls = tk.Frame(self, bg="white", height=74, highlightbackground="#d8e0e5", highlightthickness=1)
+        controls.pack(side="bottom", fill="x")
+        controls.pack_propagate(False)
+        button_row = tk.Frame(controls, bg="white")
+        button_row.pack(anchor="center", pady=10)
+        ttk.Button(button_row, text="選擇樣品照片", style="Primary.TButton", command=self.choose_image).pack(side="left", padx=8)
+        ttk.Button(button_row, text="調整標準品量測框", style="Secondary.TButton", command=self.open_baseline_editor).pack(side="left", padx=8)
+        ttk.Button(button_row, text="重新建立標準資料庫", style="Secondary.TButton", command=self.rebuild_database).pack(side="left", padx=8)
+
         body = tk.Frame(self, bg="#f4f6f8")
-        body.pack(fill="both", expand=True, padx=32, pady=26)
-        body.columnconfigure(0, weight=3)
-        body.columnconfigure(1, weight=2)
+        body.pack(fill="both", expand=True, padx=22, pady=18)
+        body.columnconfigure(0, weight=5, minsize=430)
+        body.columnconfigure(1, weight=3, minsize=300)
+        body.columnconfigure(2, weight=4, minsize=330)
         body.rowconfigure(0, weight=1)
 
         left = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 18))
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        tk.Label(left, text="待測樣品", font=("Microsoft JhengHei UI", 14, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=20, pady=(16, 0))
         self.preview_label = tk.Label(left, text="尚未選擇照片\n\n請按下方按鈕開始判斷", justify="center", font=("Microsoft JhengHei UI", 16), fg="#60717d", bg="white")
-        self.preview_label.pack(fill="both", expand=True, padx=20, pady=20)
-        tk.Label(left, text="綠框是新樣品實際量測區域", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 16))
+        self.preview_label.pack(fill="both", expand=True, padx=16, pady=12)
+        tk.Label(left, text="綠框：新樣品實際量測區域", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 12))
 
-        right = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
-        right.grid(row=0, column=1, sticky="nsew")
-        tk.Label(right, text="最接近的標準群組", font=("Microsoft JhengHei UI", 15, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=28, pady=(28, 6))
-        self.grade_label = tk.Label(right, text="—", font=("Microsoft JhengHei UI", 48, "bold"), bg="white", fg="#146c94")
-        self.grade_label.pack(anchor="w", padx=28, pady=(4, 0))
-        self.block_label = tk.Label(right, text="", font=("Microsoft JhengHei UI", 18, "bold"), bg="white", fg="#146c94")
-        self.block_label.pack(anchor="w", padx=30)
-        self.swatch = tk.Frame(right, bg="#ffffff", height=48, width=150, highlightbackground="#c5ced4", highlightthickness=1)
-        self.swatch.pack(anchor="w", padx=30, pady=(10, 0))
+        result_panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
+        result_panel.grid(row=0, column=1, sticky="nsew", padx=(0, 12))
+        tk.Label(result_panel, text="判斷結果", font=("Microsoft JhengHei UI", 14, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=20, pady=(16, 2))
+        self.grade_label = tk.Label(result_panel, text="—", font=("Microsoft JhengHei UI", 43, "bold"), bg="white", fg="#146c94")
+        self.grade_label.pack(anchor="w", padx=20)
+        self.block_label = tk.Label(result_panel, text="", font=("Microsoft JhengHei UI", 16, "bold"), bg="white", fg="#146c94")
+        self.block_label.pack(anchor="w", padx=22)
+        self.swatch = tk.Frame(result_panel, bg="#ffffff", height=42, width=138, highlightbackground="#c5ced4", highlightthickness=1)
+        self.swatch.pack(anchor="w", padx=22, pady=(8, 0))
         self.swatch.pack_propagate(False)
         self.swatch_text = tk.Label(self.swatch, text="", bg="#ffffff", fg="#253946", font=("Consolas", 11, "bold"))
         self.swatch_text.pack(fill="both", expand=True)
-        self.status_label = tk.Label(right, text="選擇照片後顯示結果", font=("Microsoft JhengHei UI", 12), bg="white", fg="#60717d", justify="left", wraplength=300)
-        self.status_label.pack(anchor="w", padx=30, pady=(8, 18))
-        ttk.Separator(right).pack(fill="x", padx=28)
-        self.detail_label = tk.Label(right, text="", font=("Microsoft JhengHei UI", 11), bg="white", fg="#3f515d", justify="left", anchor="nw", wraplength=310)
-        self.detail_label.pack(fill="x", padx=30, pady=20)
+        self.status_label = tk.Label(result_panel, text="選擇照片後顯示結果", font=("Microsoft JhengHei UI", 11), bg="white", fg="#60717d", justify="left", wraplength=280)
+        self.status_label.pack(anchor="w", padx=22, pady=(7, 8))
+        self.scale_canvas = tk.Canvas(result_panel, height=82, bg="white", highlightthickness=0)
+        self.scale_canvas.pack(fill="x", padx=14)
+        self.scale_canvas.bind("<Configure>", lambda _event: self.draw_grade_scale(self.current_scale))
+        self.range_label = tk.Label(result_panel, text="色段位置將顯示在此", font=("Microsoft JhengHei UI", 10, "bold"), bg="white", fg="#60717d")
+        self.range_label.pack(anchor="w", padx=22, pady=(0, 9))
+        ttk.Separator(result_panel).pack(fill="x", padx=20)
+        self.detail_label = tk.Label(result_panel, text="", font=("Microsoft JhengHei UI", 10), bg="white", fg="#3f515d", justify="left", anchor="nw", wraplength=275)
+        self.detail_label.pack(fill="both", expand=True, padx=22, pady=12)
 
-        controls = tk.Frame(right, bg="white")
-        controls.pack(side="bottom", fill="x", padx=28, pady=28)
-        ttk.Button(controls, text="選擇樣品照片", style="Primary.TButton", command=self.choose_image).pack(fill="x")
-        ttk.Button(controls, text="調整標準品量測框", style="Secondary.TButton", command=self.open_baseline_editor).pack(fill="x", pady=(10, 0))
-        ttk.Button(controls, text="重新建立標準資料庫", style="Secondary.TButton", command=self.rebuild_database).pack(fill="x", pady=(10, 0))
+        standard_panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
+        standard_panel.grid(row=0, column=2, sticky="nsew")
+        tk.Label(standard_panel, text="匹配到的標準圖片", font=("Microsoft JhengHei UI", 14, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=20, pady=(16, 2))
+        self.standard_name_label = tk.Label(standard_panel, text="尚未比對", font=("Microsoft JhengHei UI", 12, "bold"), bg="white", fg="#146c94")
+        self.standard_name_label.pack(anchor="w", padx=20, pady=(0, 6))
+        self.standard_preview_label = tk.Label(standard_panel, text="選擇樣品後\n會顯示匹配的標準圖", justify="center", font=("Microsoft JhengHei UI", 14), fg="#60717d", bg="#fafbfc")
+        self.standard_preview_label.pack(fill="both", expand=True, padx=14, pady=8)
+        self.standard_info_label = tk.Label(standard_panel, text="紅框會標出本次匹配的標準色塊", font=("Microsoft JhengHei UI", 10), bg="white", fg="#5c6973", justify="left", wraplength=330)
+        self.standard_info_label.pack(anchor="w", padx=20, pady=(0, 12))
+        self.after_idle(lambda: self.draw_grade_scale(None))
 
     def choose_image(self) -> None:
         path = filedialog.askopenfilename(
@@ -168,6 +191,7 @@ class ColourGradeApp(tk.Tk):
             return
         try:
             result = classify_image(path, DATABASE_PATH)
+            self.database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
             self.show_preview(path)
             self.show_result(result)
         except Exception as exc:
@@ -182,7 +206,7 @@ class ColourGradeApp(tk.Tk):
         x1, y1, x2, y2 = self.database["roi"]
         draw = ImageDraw.Draw(preview)
         draw.rectangle((round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)), outline="#20b86a", width=max(3, min(width, height) // 180))
-        preview.thumbnail((640, 520), Image.Resampling.LANCZOS)
+        preview.thumbnail((610, 545), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
 
@@ -201,6 +225,8 @@ class ColourGradeApp(tk.Tk):
         self.swatch.configure(bg=swatch_colour)
         self.swatch_text.configure(text=swatch_colour, bg=swatch_colour, fg=text_colour)
         self.status_label.configure(text=confidence_text, fg=colour)
+        self.draw_grade_scale(result["scale"])
+        self.show_standard_preview(result)
         details = [
             f"樣品 RGB：{', '.join(map(str, result['sample_rgb']))}",
             f"樣品 HEX：{result['sample_hex']}",
@@ -213,6 +239,73 @@ class ColourGradeApp(tk.Tk):
         details.append("\n最接近的五個標準色塊：")
         details.extend(f"{item['match_label']}　ΔE {item['delta_e']:.2f}" for item in result["nearest"])
         self.detail_label.configure(text="\n".join(details))
+
+    def show_standard_preview(self, result: dict) -> None:
+        record = next(
+            (item for item in self.database["references"] if item["label"] == result["grade"]),
+            None,
+        )
+        if record is None:
+            self.standard_name_label.configure(text="找不到標準圖")
+            return
+        path = REFERENCE_DIR / record["source"]
+        image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"無法讀取標準圖：{path.name}")
+        preview = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        width, height = preview.size
+        draw = ImageDraw.Draw(preview)
+        for block in record["blocks"]:
+            x1, y1, x2, y2 = block["roi"]
+            matched = block["position"] == result["block_position"]
+            colour = "#e34f32" if matched else "#aebbc3"
+            line_width = max(5 if matched else 2, min(width, height) // (140 if matched else 260))
+            draw.rectangle(
+                (round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)),
+                outline=colour,
+                width=line_width,
+            )
+        preview.thumbnail((385, 510), Image.Resampling.LANCZOS)
+        self.standard_preview_image = ImageTk.PhotoImage(preview)
+        self.standard_preview_label.configure(image=self.standard_preview_image, text="", bg="white")
+        self.standard_name_label.configure(text=f"群組 {result['grade']}／{result['block_position_name']}色塊")
+        self.standard_info_label.configure(text=(
+            f"檔案：{record['source']}\n"
+            f"紅框：本次匹配區域\n"
+            f"標準 RGB：{', '.join(map(str, result['standard_rgb']))}　{result['standard_hex']}"
+        ))
+
+    def draw_grade_scale(self, scale: dict | None) -> None:
+        self.current_scale = scale
+        self.scale_canvas.delete("all")
+        self.update_idletasks()
+        width = max(300, self.scale_canvas.winfo_width())
+        left, right, line_y = 14, width - 14, 34
+        value_to_x = lambda value: left + (float(value) - 1.0) / 4.0 * (right - left)
+        ticks = [
+            (1.0, "1"), (1.5, "1-2"), (2.0, "2"), (2.5, "2-3"),
+            (3.0, "3"), (3.5, "3-4"), (4.0, "4"), (4.5, "4-5"), (5.0, "5"),
+        ]
+        self.scale_canvas.create_line(left, line_y, right, line_y, fill="#aebbc3", width=3)
+        if scale:
+            interval_left = value_to_x(scale["lower_value"])
+            interval_right = value_to_x(scale["upper_value"])
+            self.scale_canvas.create_line(interval_left, line_y, interval_right, line_y, fill="#42a5c8", width=7)
+        for value, label in ticks:
+            x = value_to_x(value)
+            self.scale_canvas.create_line(x, line_y - 7, x, line_y + 7, fill="#50636f", width=2)
+            self.scale_canvas.create_text(x, line_y + 22, text=label, fill="#50636f", font=("Microsoft JhengHei UI", 8))
+        if scale:
+            marker_x = value_to_x(scale["estimated_value"])
+            self.scale_canvas.create_polygon(marker_x, line_y - 8, marker_x - 7, line_y - 20, marker_x + 7, line_y - 20, fill="#d65a3a", outline="")
+            self.scale_canvas.create_text(marker_x, line_y - 29, text=f"{scale['estimated_value']:.2f}", fill="#b4432b", font=("Consolas", 9, "bold"))
+            if scale["lower_label"] == scale["upper_label"]:
+                range_text = f"目前最接近：{scale['closest_group']}"
+            else:
+                range_text = f"推估介於：{scale['lower_label']} ～ {scale['upper_label']}"
+            self.range_label.configure(text=range_text, fg="#275f78")
+        else:
+            self.range_label.configure(text="色段位置將顯示在此", fg="#60717d")
 
 
 def main() -> int:

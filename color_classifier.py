@@ -298,6 +298,23 @@ def classify_image(image_path: Path, database_path: Path) -> dict:
     candidates.sort(key=lambda item: item["delta_e"])
     best = candidates[0]
     second = candidates[1] if len(candidates) > 1 else None
+    group_candidates = {}
+    for candidate in candidates:
+        current = group_candidates.get(candidate["label"])
+        if current is None or candidate["delta_e"] < current["delta_e"]:
+            group_candidates[candidate["label"]] = candidate
+    nearest_groups = sorted(group_candidates.values(), key=lambda item: item["delta_e"])
+    first_group = nearest_groups[0]
+    second_group = nearest_groups[1] if len(nearest_groups) > 1 else first_group
+    distance_sum = first_group["delta_e"] + second_group["delta_e"]
+    if distance_sum <= 1e-9:
+        estimated_value = (first_group["value"] + second_group["value"]) / 2
+    else:
+        estimated_value = (
+            first_group["value"] * second_group["delta_e"]
+            + second_group["value"] * first_group["delta_e"]
+        ) / distance_sum
+    lower_group, upper_group = sorted((first_group, second_group), key=lambda item: item["value"])
     separation = (second["delta_e"] - best["delta_e"]) if second else float("inf")
     confidence = "high" if separation >= 2.0 else "medium" if separation >= 0.7 else "low"
     return {
@@ -321,6 +338,17 @@ def classify_image(image_path: Path, database_path: Path) -> dict:
         "delta_e": round(best["delta_e"], 3),
         "confidence": confidence,
         "boundary_candidate": second["match_label"] if second and confidence != "high" else None,
+        "scale": {
+            "estimated_value": round(float(estimated_value), 3),
+            "lower_label": lower_group["label"],
+            "lower_value": lower_group["value"],
+            "upper_label": upper_group["label"],
+            "upper_value": upper_group["value"],
+            "closest_group": first_group["label"],
+            "closest_group_delta_e": round(first_group["delta_e"], 3),
+            "second_group": second_group["label"],
+            "second_group_delta_e": round(second_group["delta_e"], 3),
+        },
         "measured_lab": [round(float(value), 4) for value in lab],
         "lab_mad": [round(float(value), 4) for value in mad],
         "sampled_pixels": pixels,
