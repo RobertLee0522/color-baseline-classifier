@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
+from band_detector import BandDetectorWindow
 from baseline_editor import BaselineEditor
 
 from color_classifier import (
@@ -72,6 +73,7 @@ class ColourGradeApp(tk.Tk):
         self.selected_standard: tuple[str, str] | None = None
         self.scale_hitboxes: list[tuple[float, float, float, float, str, str]] = []
         self.baseline_editor: BaselineEditor | None = None
+        self.band_detector: BandDetectorWindow | None = None
         self.database = self.ensure_database()
         self.create_layout()
         if initial_image and initial_image.exists():
@@ -114,6 +116,7 @@ class ColourGradeApp(tk.Tk):
         button_row = tk.Frame(controls, bg="white")
         button_row.pack(anchor="center", pady=10)
         ttk.Button(button_row, text="選擇樣品照片", style="Primary.TButton", command=self.choose_image).pack(side="left", padx=8)
+        ttk.Button(button_row, text="偵測樣品色段", style="Secondary.TButton", command=self.open_band_detector).pack(side="left", padx=8)
         ttk.Button(button_row, text="調整標準品量測框", style="Secondary.TButton", command=self.open_baseline_editor).pack(side="left", padx=8)
         ttk.Button(button_row, text="重新建立標準資料庫", style="Secondary.TButton", command=self.rebuild_database).pack(side="left", padx=8)
 
@@ -191,6 +194,13 @@ class ColourGradeApp(tk.Tk):
             messagebox.showinfo("完成", "已重新量測每張標準圖的上下色塊，並更新各組的色差刻度。")
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showerror("更新失敗", str(exc))
+
+    def open_band_detector(self) -> None:
+        if self.band_detector is not None and self.band_detector.winfo_exists():
+            self.band_detector.lift()
+            self.band_detector.focus_force()
+            return
+        self.band_detector = BandDetectorWindow(self)
 
     def open_baseline_editor(self) -> None:
         if self.baseline_editor is not None and self.baseline_editor.winfo_exists():

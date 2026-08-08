@@ -12,6 +12,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
@@ -19,6 +20,13 @@ DEFAULT_ROI = (0.35, 0.35, 0.65, 0.65)
 GRADE_LABEL_PATTERN = re.compile(r"\d+(?:-\d+)?$")
 POSITION_NAMES = {"upper": "上半", "lower": "下半"}
 ROI_CONFIG_FILENAME = "roi_config.json"
+
+DEFAULT_BAND_ROI = (0.02, 0.02, 0.98, 0.98)
+BAND_MERGE_DELTA_E = 2.0
+BAND_MIN_FRACTION = 0.04
+BAND_INSET_RATIO = 0.18
+BAND_CROSS_INSET_RATIO = 0.12
+AXIS_NAMES = {"x": "橫向並排（直條）", "y": "縱向堆疊（橫條）"}
 
 
 def read_image(path: Path) -> np.ndarray:
@@ -183,6 +191,185 @@ def standard_block_rois(
     return split_y, split_score, rois
 
 
+def find_sample_area(
+    image: np.ndarray,
+    roi: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Shrink the working area to the sample, dropping the surrounding background.
+
+    Background matters more than it looks: the background-to-sample edge is the
+    strongest step in the picture, so left in, it is read as a band boundary and
+    can even decide the layout orientation. The surrounding frame of the working
+    area is taken as the background colour, and rows and columns that are mostly
+    unlike it bound the sample. A sample that already fills the frame leaves
+    nearly every row and column occupied, so the area is returned unchanged.
+    """
+    height, width = image.shape[:2]
+    x1, y1 = round(roi[0] * width), round(roi[1] * height)
+    x2, y2 = round(roi[2] * width), round(roi[3] * height)
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        raise ValueError("Working area does not contain pixels")
+    lab = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+    crop_height, crop_width = lab.shape[:2]
+    edge = max(2, round(0.03 * min(crop_height, crop_width)))
+    frame = np.concatenate([
+        lab[:edge].reshape(-1, 3), lab[-edge:].reshape(-1, 3),
+        lab[:, :edge].reshape(-1, 3), lab[:, -edge:].reshape(-1, 3),
+    ])
+    distance = np.linalg.norm(lab - np.median(frame, axis=0), axis=2)
+    unlike_background = distance > max(6.0, 0.25 * float(np.quantile(distance, 0.99)))
+
+    rows = np.flatnonzero(unlike_background.mean(axis=1) > 0.5)
+    columns = np.flatnonzero(unlike_background.mean(axis=0) > 0.5)
+    if rows.size < 0.15 * crop_height or columns.size < 0.15 * crop_width:
+        return roi
+    margin_y = max(1, round(0.02 * (rows[-1] - rows[0])))
+    margin_x = max(1, round(0.02 * (columns[-1] - columns[0])))
+    return (
+        (x1 + columns[0] + margin_x) / width,
+        (y1 + rows[0] + margin_y) / height,
+        (x1 + columns[-1] - margin_x + 1) / width,
+        (y1 + rows[-1] - margin_y + 1) / height,
+    )
+
+
+def band_profile(lab_crop: np.ndarray, axis: str) -> np.ndarray:
+    """Collapse the working area to one colour per column ('x') or per row ('y')."""
+    return np.median(lab_crop, axis=0 if axis == "x" else 1)
+
+
+def step_scores(profile: np.ndarray, window: int, gap: int) -> tuple[np.ndarray, np.ndarray]:
+    """Colour step at every position, comparing the medians on either side of it.
+
+    The gap skips the transition pixels themselves, which are a blend of the two
+    neighbours and would otherwise blunt the peak.
+    """
+    segment = window - gap
+    count = profile.shape[0]
+    if segment < 1 or count < 2 * window + 1:
+        return np.zeros(0), np.zeros(0, dtype=int)
+    medians = np.median(sliding_window_view(profile, segment, axis=0), axis=-1)
+    positions = np.arange(window, count - window + 1)
+    return np.linalg.norm(medians[positions + gap] - medians[positions - window], axis=1), positions
+
+
+def find_band_edges(scores: np.ndarray, positions: np.ndarray, min_band: int, threshold: float) -> list[int]:
+    """Take the strongest steps first, keeping them at least one band apart."""
+    edges: list[int] = []
+    for index in np.argsort(scores)[::-1]:
+        if scores[index] < threshold:
+            break
+        position = int(positions[index])
+        if all(abs(position - edge) >= min_band for edge in edges):
+            edges.append(position)
+    return sorted(edges)
+
+
+def band_roi(
+    bounds: tuple[int, int],
+    axis: str,
+    roi: tuple[float, float, float, float],
+    size: tuple[int, int],
+    inset: float,
+) -> tuple[float, float, float, float]:
+    """Turn a band's extent along the profile into an image-fraction ROI.
+
+    Each band is inset from its own edges so the measured area stays clear of the
+    transitions, and inset on the cross axis to avoid the strip's outer edges.
+    """
+    width, height = size
+    start, end = bounds
+    pad = max(round(inset * (end - start)), 1)
+    if (end - start) - 2 * pad < 2:
+        pad = max(((end - start) - 2) // 2, 0)
+    near, far = start + pad, end - pad
+    if axis == "x":
+        origin = round(roi[0] * width)
+        cross_pad = BAND_CROSS_INSET_RATIO * (roi[3] - roi[1])
+        return ((origin + near) / width, roi[1] + cross_pad, (origin + far) / width, roi[3] - cross_pad)
+    origin = round(roi[1] * height)
+    cross_pad = BAND_CROSS_INSET_RATIO * (roi[2] - roi[0])
+    return (roi[0] + cross_pad, (origin + near) / height, roi[2] - cross_pad, (origin + far) / height)
+
+
+def detect_colour_bands(
+    image: np.ndarray,
+    roi: tuple[float, float, float, float] = DEFAULT_BAND_ROI,
+    axis: str = "auto",
+    merge_delta_e: float = BAND_MERGE_DELTA_E,
+    inset: float = BAND_INSET_RATIO,
+    auto_crop: bool = True,
+) -> dict:
+    """Split a multi-band sample into its colour segments and frame each one.
+
+    Works for strips laid out either way round: the axis carrying the bands is
+    the one with the stronger colour step, because collapsing across the bands
+    leaves a flat profile while collapsing along them does not.
+    """
+    height, width = image.shape[:2]
+    given_roi = roi
+    if auto_crop:
+        roi = find_sample_area(image, roi)
+    x1, y1 = round(roi[0] * width), round(roi[1] * height)
+    x2, y2 = round(roi[2] * width), round(roi[3] * height)
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        raise ValueError("Working area does not contain pixels")
+    lab_crop = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+
+    measured = {}
+    for candidate in ("x", "y"):
+        profile = band_profile(lab_crop, candidate)
+        count = profile.shape[0]
+        window = max(6, round(0.02 * count))
+        scores, positions = step_scores(profile, window, max(2, round(0.004 * count)))
+        measured[candidate] = (profile, scores, positions)
+    if axis == "auto":
+        axis = max(("x", "y"), key=lambda candidate: float(measured[candidate][1].max(initial=0.0)))
+    elif axis not in ("x", "y"):
+        raise ValueError(f"Unknown band axis: {axis}")
+    profile, scores, positions = measured[axis]
+
+    count = profile.shape[0]
+    peak = float(scores.max(initial=0.0))
+    edges = find_band_edges(scores, positions, max(3, round(BAND_MIN_FRACTION * count)), max(1.0, 0.05 * peak))
+    bounds = [(start, end) for start, end in zip([0, *edges], [*edges, count])]
+
+    def measure(extent: tuple[int, int]) -> dict:
+        return colour_measurement(image, band_roi(extent, axis, roi, (width, height), inset))
+
+    bands = [measure(extent) for extent in bounds]
+    # Neighbours that are not actually different colours are one band that the
+    # step detector split; merging by CIEDE2000 is what decides how many bands
+    # there really are, so the edge threshold above can stay permissive.
+    while len(bands) > 1:
+        deltas = [delta_e_2000(bands[i]["lab"], bands[i + 1]["lab"]) for i in range(len(bands) - 1)]
+        closest = int(np.argmin(deltas))
+        if deltas[closest] >= merge_delta_e:
+            break
+        bounds[closest : closest + 2] = [(bounds[closest][0], bounds[closest + 1][1])]
+        bands[closest : closest + 2] = [measure(bounds[closest])]
+
+    for index, band in enumerate(bands):
+        band["index"] = index + 1
+        band["name"] = f"第{index + 1}段"
+        band["extent"] = [round(bounds[index][0] / count, 6), round(bounds[index][1] / count, 6)]
+        following = bands[index + 1] if index + 1 < len(bands) else None
+        band["delta_e_to_next"] = round(delta_e_2000(band["lab"], following["lab"]), 3) if following else None
+    return {
+        "axis": axis,
+        "axis_name": AXIS_NAMES[axis],
+        "working_roi": [round(float(value), 6) for value in given_roi],
+        "sample_roi": [round(float(value), 6) for value in roi],
+        "auto_cropped": bool(auto_crop and tuple(roi) != tuple(given_roi)),
+        "band_count": len(bands),
+        "edge_peak": round(peak, 4),
+        "merge_delta_e": merge_delta_e,
+        "bands": bands,
+    }
+
+
 def validate_block_rois(rois: dict[str, list[float] | tuple[float, ...]]) -> dict[str, tuple[float, float, float, float]]:
     validated = {}
     for position in ("upper", "lower"):
@@ -204,18 +391,25 @@ def load_roi_config(source: Path) -> dict[str, dict[str, tuple[float, float, flo
     return {name: validate_block_rois(entry) for name, entry in images.items()}
 
 
-def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], position: str) -> dict:
+def colour_measurement(image: np.ndarray, roi: tuple[float, float, float, float]) -> dict:
+    """Robust colour of one region, in every representation the callers report."""
     median, mad, pixels = lab_measurement(image, roi)
     rgb = lab_to_rgb(median)
     return {
-        "position": position,
-        "position_name": POSITION_NAMES[position],
         "roi": [round(float(value), 6) for value in roi],
         "lab": [round(float(value), 4) for value in median],
         "lab_mad": [round(float(value), 4) for value in mad],
         "rgb": rgb,
         "hex": rgb_to_hex(rgb),
         "sampled_pixels": pixels,
+    }
+
+
+def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], position: str) -> dict:
+    return {
+        "position": position,
+        "position_name": POSITION_NAMES[position],
+        **colour_measurement(image, roi),
     }
 
 
@@ -280,6 +474,57 @@ def save_standard_preview(path: Path, record: dict) -> None:
     cv2.putText(canvas, upper_text, (24, height + 82), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
     cv2.putText(canvas, lower_text, (24, height + 126), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
     write_image(path.with_name(f"preview_{path.name}"), canvas)
+
+
+def save_band_preview(path: Path, image: np.ndarray, detection: dict) -> Path:
+    """Draw the generated frames on the sample and strip the colours underneath."""
+    canvas_image = image.copy()
+    height, width = canvas_image.shape[:2]
+    thickness = max(2, min(width, height) // 300)
+    for band in detection["bands"]:
+        x1, y1, x2, y2 = band["roi"]
+        left_top = (round(x1 * width), round(y1 * height))
+        right_bottom = (round(x2 * width), round(y2 * height))
+        cv2.rectangle(canvas_image, left_top, right_bottom, (60, 220, 60), thickness)
+        cv2.putText(canvas_image, str(band["index"]), (left_top[0] + 6, left_top[1] + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (60, 220, 60), thickness, cv2.LINE_AA)
+
+    strip_height = max(96, height // 8)
+    canvas = np.full((height + strip_height, width, 3), 255, dtype=np.uint8)
+    canvas[:height] = canvas_image
+    cell = width / len(detection["bands"])
+    for index, band in enumerate(detection["bands"]):
+        left, right = round(index * cell), round((index + 1) * cell)
+        canvas[height:, left:right] = np.array(band["rgb"][::-1], dtype=np.uint8)
+        text_colour = (255, 255, 255) if sum(band["rgb"]) / 3 < 135 else (24, 38, 48)
+        scale = max(0.4, width / 2600)
+        cv2.putText(canvas, f"{band['index']}", (left + 8, height + 28), cv2.FONT_HERSHEY_SIMPLEX, scale * 1.4, text_colour, max(1, thickness // 2), cv2.LINE_AA)
+        cv2.putText(canvas, band["hex"], (left + 8, height + strip_height - 14), cv2.FONT_HERSHEY_SIMPLEX, scale, text_colour, max(1, thickness // 2), cv2.LINE_AA)
+    output = path.with_name(f"bands_{path.stem}.png")
+    write_image(output, canvas)
+    return output
+
+
+def detect_bands(args: argparse.Namespace) -> int:
+    path = Path(args.image)
+    image = read_image(path)
+    detection = detect_colour_bands(image, args.roi, args.axis, args.min_delta, auto_crop=not args.no_auto_crop)
+    detection["image"] = str(path)
+    if not args.no_preview:
+        detection["preview"] = str(save_band_preview(path, image, detection))
+    if args.json:
+        print(json.dumps(detection, ensure_ascii=False, indent=2))
+        return 0
+    count = detection["band_count"]
+    print(f"Layout: {detection['axis_name']} | {count} band{'s' if count != 1 else ''} | strongest edge {detection['edge_peak']:.2f}")
+    if detection["auto_cropped"]:
+        print("Sample area: " + ", ".join(f"{value:.3f}" for value in detection["sample_roi"]))
+    for band in detection["bands"]:
+        roi_text = ", ".join(f"{value:.3f}" for value in band["roi"])
+        gap = f" | dE00 to next {band['delta_e_to_next']:.2f}" if band["delta_e_to_next"] is not None else ""
+        print(f"  {band['name']}: RGB {band['rgb']} {band['hex']} | ROI {roi_text}{gap}")
+    if "preview" in detection:
+        print(f"Preview: {detection['preview']}")
+    return 0
 
 
 def build_database(args: argparse.Namespace) -> int:
@@ -491,6 +736,15 @@ def parser() -> argparse.ArgumentParser:
     query.add_argument("--database", default="color_database.json", help="Database path")
     query.add_argument("--json", action="store_true", help="Print structured JSON result")
     query.set_defaults(func=classify)
+    bands = commands.add_parser("bands", help="Detect the colour bands of a multi-band sample and frame each one")
+    bands.add_argument("image", help="Sample image path")
+    bands.add_argument("--roi", type=parse_roi, default=DEFAULT_BAND_ROI, help="Working area as x1,y1,x2,y2 fractions")
+    bands.add_argument("--axis", choices=("auto", "x", "y"), default="auto", help="Band layout: x for side-by-side columns, y for stacked rows")
+    bands.add_argument("--min-delta", type=float, default=BAND_MERGE_DELTA_E, help="Merge neighbouring bands closer than this CIEDE2000 difference")
+    bands.add_argument("--no-auto-crop", action="store_true", help="Keep the whole working area instead of trimming to the detected sample")
+    bands.add_argument("--no-preview", action="store_true", help="Skip writing bands_<name>.png")
+    bands.add_argument("--json", action="store_true", help="Print structured JSON result")
+    bands.set_defaults(func=detect_bands)
     return cli
 
 
