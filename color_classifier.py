@@ -22,8 +22,11 @@ POSITION_NAMES = {"upper": "上半", "lower": "下半"}
 ROI_CONFIG_FILENAME = "roi_config.json"
 
 DEFAULT_BAND_ROI = (0.02, 0.02, 0.98, 0.98)
-BAND_MERGE_DELTA_E = 2.0
-BAND_MIN_FRACTION = 0.04
+BAND_MERGE_DELTA_E = 0.5
+BAND_EDGE_SENSITIVITY = 10.0
+BAND_EDGE_FLOOR = 0.3
+BAND_SPREAD_FLOOR = 0.05
+BAND_MIN_FRACTION = 0.025
 BAND_INSET_RATIO = 0.18
 BAND_CROSS_INSET_RATIO = 0.12
 AXIS_NAMES = {"x": "橫向並排（直條）", "y": "縱向堆疊（橫條）"}
@@ -213,12 +216,20 @@ def find_sample_area(
     lab = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
     crop_height, crop_width = lab.shape[:2]
     edge = max(2, round(0.03 * min(crop_height, crop_width)))
-    frame = np.concatenate([
-        lab[:edge].reshape(-1, 3), lab[-edge:].reshape(-1, 3),
-        lab[:, :edge].reshape(-1, 3), lab[:, -edge:].reshape(-1, 3),
-    ])
-    distance = np.linalg.norm(lab - np.median(frame, axis=0), axis=2)
-    unlike_background = distance > max(6.0, 0.25 * float(np.quantile(distance, 0.99)))
+    ring = np.zeros((crop_height, crop_width), dtype=bool)
+    ring[:edge] = ring[-edge:] = True
+    ring[:, :edge] = ring[:, -edge:] = True
+
+    # Fit the background as a smooth surface rather than one colour: real
+    # lighting falls off across the frame, and a flat background estimate would
+    # then read as "unlike background" on the dim side and swallow the sample.
+    ys, xs = np.mgrid[0:crop_height, 0:crop_width]
+    xs = xs / max(crop_width - 1, 1)
+    ys = ys / max(crop_height - 1, 1)
+    basis = np.stack([np.ones_like(xs), xs, ys, xs * ys, xs**2, ys**2], axis=-1)
+    coefficients, *_ = np.linalg.lstsq(basis[ring], lab[ring], rcond=None)
+    distance = np.linalg.norm(lab - basis @ coefficients, axis=2)
+    unlike_background = distance > max(4.0, 0.25 * float(np.quantile(distance, 0.99)))
 
     rows = np.flatnonzero(unlike_background.mean(axis=1) > 0.5)
     columns = np.flatnonzero(unlike_background.mean(axis=0) > 0.5)
@@ -239,31 +250,104 @@ def band_profile(lab_crop: np.ndarray, axis: str) -> np.ndarray:
     return np.median(lab_crop, axis=0 if axis == "x" else 1)
 
 
-def step_scores(profile: np.ndarray, window: int, gap: int) -> tuple[np.ndarray, np.ndarray]:
-    """Colour step at every position, comparing the medians on either side of it.
+def step_scores(profile: np.ndarray, window: int, gap: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Colour step at every position, and how significant that step is.
 
     The gap skips the transition pixels themselves, which are a blend of the two
     neighbours and would otherwise blunt the peak.
+
+    Significance divides the step by the spread inside the two windows being
+    compared, which is what separates a boundary from a lighting gradient. A
+    gradient produces a step *and* a proportional spread within each window, so
+    its ratio stays low however steep it is, while a real boundary sits between
+    two flat runs and its ratio is large even when the two colours are close.
     """
     segment = window - gap
     count = profile.shape[0]
     if segment < 1 or count < 2 * window + 1:
-        return np.zeros(0), np.zeros(0, dtype=int)
-    medians = np.median(sliding_window_view(profile, segment, axis=0), axis=-1)
+        return np.zeros(0), np.zeros(0), np.zeros(0, dtype=int)
+    windows = sliding_window_view(profile, segment, axis=0)
+    medians = np.median(windows, axis=-1)
+    spread = np.linalg.norm(np.median(np.abs(windows - medians[..., None]), axis=-1), axis=1)
     positions = np.arange(window, count - window + 1)
-    return np.linalg.norm(medians[positions + gap] - medians[positions - window], axis=1), positions
+    left, right = positions - window, positions + gap
+    steps = np.linalg.norm(medians[right] - medians[left], axis=1)
+    # Quantisation makes a clean run's spread exactly zero, which would rank a
+    # meaningless step as infinitely significant, so the divisor gets a floor.
+    local = spread[left] + spread[right]
+    return steps, steps / np.maximum(local, max(BAND_SPREAD_FLOOR, 0.5 * float(np.median(local)))), positions
 
 
-def find_band_edges(scores: np.ndarray, positions: np.ndarray, min_band: int, threshold: float) -> list[int]:
-    """Take the strongest steps first, keeping them at least one band apart."""
+def find_band_edges(
+    steps: np.ndarray,
+    significance: np.ndarray,
+    positions: np.ndarray,
+    min_band: int,
+    threshold: float,
+    floor: float,
+) -> list[int]:
+    """Take the most significant steps first, keeping them at least one band apart.
+
+    The floor keeps a perfectly flat strip from promoting meaningless steps: with
+    no spread at all, any step is infinitely significant.
+    """
     edges: list[int] = []
-    for index in np.argsort(scores)[::-1]:
-        if scores[index] < threshold:
+    for index in np.argsort(significance)[::-1]:
+        if significance[index] < threshold:
             break
+        if steps[index] < floor:
+            continue
         position = int(positions[index])
         if all(abs(position - edge) >= min_band for edge in edges):
             edges.append(position)
     return sorted(edges)
+
+
+def band_drift(profile: np.ndarray, bounds: tuple[int, int]) -> float:
+    """How much a band's own colour shifts from one end of itself to the other.
+
+    A band should be one colour. Drift means the lighting falls across it, and
+    once drift approaches the difference between neighbouring bands, no detector
+    can tell a boundary from the slope.
+    """
+    start, end = bounds
+    third = max(1, (end - start) // 3)
+    near = np.median(profile[start : start + third], axis=0)
+    far = np.median(profile[end - third : end], axis=0)
+    return delta_e_2000(near, far)
+
+
+def band_quality(
+    bands: list[dict],
+    steps: np.ndarray,
+    positions: np.ndarray,
+    edges: list[int],
+    min_band: int,
+) -> dict:
+    """Judge whether the bands are separated by more than the photo's own noise.
+
+    Two things masquerade as boundaries: lighting sloping across a band, and
+    grain or compression inside it. When either is comparable to the difference
+    between neighbouring bands the result cannot be trusted however the
+    thresholds are set, and saying so is more use than a confident wrong answer.
+    """
+    differences = [band["delta_e_to_next"] for band in bands if band["delta_e_to_next"] is not None]
+    separation = min(differences) if differences else 0.0
+    drift = max((band["drift"] for band in bands), default=0.0)
+    off_edge = steps[[all(abs(int(position) - edge) >= min_band for edge in edges) for position in positions]] if edges else steps
+    grain = float(np.quantile(off_edge, 0.90)) if off_edge.size else 0.0
+    # A single band has nothing to be separated from, so there is nothing to doubt.
+    reliable = not differences or separation >= 2 * max(drift, grain)
+    return {
+        "separation": round(separation, 3),
+        "drift": round(drift, 3),
+        "grain": round(grain, 3),
+        "reliable": reliable,
+        "warning": None if reliable or not differences else (
+            "光線不均：色段內部本身的顏色變化已接近段與段的差異" if drift >= grain
+            else "雜訊或壓縮過重：段內的顏色跳動已接近段與段的差異"
+        ),
+    }
 
 
 def band_roi(
@@ -300,12 +384,19 @@ def detect_colour_bands(
     merge_delta_e: float = BAND_MERGE_DELTA_E,
     inset: float = BAND_INSET_RATIO,
     auto_crop: bool = True,
+    sensitivity: float = BAND_EDGE_SENSITIVITY,
 ) -> dict:
     """Split a multi-band sample into its colour segments and frame each one.
 
     Works for strips laid out either way round: the axis carrying the bands is
     the one with the stronger colour step, because collapsing across the bands
     leaves a flat profile while collapsing along them does not.
+
+    Whether a step is a real boundary is judged against the noise inside the
+    bands rather than against a fixed colour difference. A step of 1 is a
+    boundary on a clean strip and is nothing on a grainy one, so an absolute
+    threshold either misses the subtle same-hue boundaries that a light-to-dark
+    ramp is made of, or invents boundaries in noise.
     """
     height, width = image.shape[:2]
     given_roi = roi
@@ -322,18 +413,22 @@ def detect_colour_bands(
     for candidate in ("x", "y"):
         profile = band_profile(lab_crop, candidate)
         count = profile.shape[0]
-        window = max(6, round(0.02 * count))
-        scores, positions = step_scores(profile, window, max(2, round(0.004 * count)))
-        measured[candidate] = (profile, scores, positions)
+        min_band = max(3, round(BAND_MIN_FRACTION * count))
+        # Keep both comparison windows inside one band, or a narrow band's own
+        # width would blunt the very step that marks its edge.
+        window = max(4, min(round(0.02 * count), max(4, min_band // 2)))
+        steps, significance, positions = step_scores(profile, window, max(1, round(0.3 * window)))
+        # Only steps big enough to mean anything get to speak for their axis.
+        real = significance[steps >= BAND_EDGE_FLOOR]
+        measured[candidate] = (profile, steps, significance, positions, min_band, float(real.max(initial=0.0)))
     if axis == "auto":
-        axis = max(("x", "y"), key=lambda candidate: float(measured[candidate][1].max(initial=0.0)))
+        axis = max(("x", "y"), key=lambda candidate: measured[candidate][5])
     elif axis not in ("x", "y"):
         raise ValueError(f"Unknown band axis: {axis}")
-    profile, scores, positions = measured[axis]
+    profile, steps, significance, positions, min_band, best_significance = measured[axis]
 
     count = profile.shape[0]
-    peak = float(scores.max(initial=0.0))
-    edges = find_band_edges(scores, positions, max(3, round(BAND_MIN_FRACTION * count)), max(1.0, 0.05 * peak))
+    edges = find_band_edges(steps, significance, positions, min_band, sensitivity, BAND_EDGE_FLOOR)
     bounds = [(start, end) for start, end in zip([0, *edges], [*edges, count])]
 
     def measure(extent: tuple[int, int]) -> dict:
@@ -355,8 +450,11 @@ def detect_colour_bands(
         band["index"] = index + 1
         band["name"] = f"第{index + 1}段"
         band["extent"] = [round(bounds[index][0] / count, 6), round(bounds[index][1] / count, 6)]
+        band["drift"] = round(band_drift(profile, bounds[index]), 3)
         following = bands[index + 1] if index + 1 < len(bands) else None
         band["delta_e_to_next"] = round(delta_e_2000(band["lab"], following["lab"]), 3) if following else None
+
+    quality = band_quality(bands, steps, positions, edges, min_band)
     return {
         "axis": axis,
         "axis_name": AXIS_NAMES[axis],
@@ -364,7 +462,10 @@ def detect_colour_bands(
         "sample_roi": [round(float(value), 6) for value in roi],
         "auto_cropped": bool(auto_crop and tuple(roi) != tuple(given_roi)),
         "band_count": len(bands),
-        "edge_peak": round(peak, 4),
+        "edge_peak": round(float(steps.max(initial=0.0)), 4),
+        "best_significance": round(best_significance, 2),
+        "sensitivity": sensitivity,
+        "quality": quality,
         "merge_delta_e": merge_delta_e,
         "bands": bands,
     }
@@ -507,7 +608,7 @@ def save_band_preview(path: Path, image: np.ndarray, detection: dict) -> Path:
 def detect_bands(args: argparse.Namespace) -> int:
     path = Path(args.image)
     image = read_image(path)
-    detection = detect_colour_bands(image, args.roi, args.axis, args.min_delta, auto_crop=not args.no_auto_crop)
+    detection = detect_colour_bands(image, args.roi, args.axis, args.min_delta, auto_crop=not args.no_auto_crop, sensitivity=args.sensitivity)
     detection["image"] = str(path)
     if not args.no_preview:
         detection["preview"] = str(save_band_preview(path, image, detection))
@@ -515,7 +616,13 @@ def detect_bands(args: argparse.Namespace) -> int:
         print(json.dumps(detection, ensure_ascii=False, indent=2))
         return 0
     count = detection["band_count"]
-    print(f"Layout: {detection['axis_name']} | {count} band{'s' if count != 1 else ''} | strongest edge {detection['edge_peak']:.2f}")
+    print(f"Layout: {detection['axis_name']} | {count} band{'s' if count != 1 else ''}")
+    print(f"Edges: strongest step {detection['edge_peak']:.2f} | best significance {detection['best_significance']:.1f} (threshold {detection['sensitivity']:.1f})")
+    quality = detection["quality"]
+    print(f"Quality: separation {quality['separation']:.2f} vs drift {quality['drift']:.2f} / grain {quality['grain']:.2f}"
+          + ("" if quality["reliable"] else "  <-- UNRELIABLE"))
+    if quality["warning"]:
+        print(f"  {quality['warning']}")
     if detection["auto_cropped"]:
         print("Sample area: " + ", ".join(f"{value:.3f}" for value in detection["sample_roi"]))
     for band in detection["bands"]:
@@ -741,6 +848,7 @@ def parser() -> argparse.ArgumentParser:
     bands.add_argument("--roi", type=parse_roi, default=DEFAULT_BAND_ROI, help="Working area as x1,y1,x2,y2 fractions")
     bands.add_argument("--axis", choices=("auto", "x", "y"), default="auto", help="Band layout: x for side-by-side columns, y for stacked rows")
     bands.add_argument("--min-delta", type=float, default=BAND_MERGE_DELTA_E, help="Merge neighbouring bands closer than this CIEDE2000 difference")
+    bands.add_argument("--sensitivity", type=float, default=BAND_EDGE_SENSITIVITY, help="How many times the local spread a step must exceed to count as a boundary; lower finds fainter boundaries")
     bands.add_argument("--no-auto-crop", action="store_true", help="Keep the whole working area instead of trimming to the detected sample")
     bands.add_argument("--no-preview", action="store_true", help="Skip writing bands_<name>.png")
     bands.add_argument("--json", action="store_true", help="Print structured JSON result")

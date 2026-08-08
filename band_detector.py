@@ -12,6 +12,7 @@ import cv2
 from PIL import Image, ImageTk
 
 from color_classifier import (
+    BAND_EDGE_SENSITIVITY,
     BAND_MERGE_DELTA_E,
     DEFAULT_BAND_ROI,
     detect_colour_bands,
@@ -83,11 +84,15 @@ class BandDetectorWindow(tk.Toplevel):
         axis_picker.pack(fill="x", padx=20, pady=(2, 10))
         axis_picker.bind("<<ComboboxSelected>>", lambda _event: self.redetect())
 
+        tk.Label(panel, text="分界靈敏度（越小越容易切開，深淺相近時調小）", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681", wraplength=280, justify="left").pack(anchor="w", padx=20)
+        self.sensitivity_var = tk.DoubleVar(value=BAND_EDGE_SENSITIVITY)
+        ttk.Spinbox(panel, from_=2.0, to=40.0, increment=1.0, textvariable=self.sensitivity_var, width=8, font=("Consolas", 11), command=self.redetect).pack(anchor="w", padx=20, pady=(2, 8))
+
         tk.Label(panel, text="最小色差（低於此值的相鄰段視為同一段）", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681", wraplength=280, justify="left").pack(anchor="w", padx=20)
         self.min_delta_var = tk.DoubleVar(value=BAND_MERGE_DELTA_E)
         delta_row = tk.Frame(panel, bg="white")
         delta_row.pack(fill="x", padx=20, pady=(2, 10))
-        ttk.Spinbox(delta_row, from_=0.5, to=20.0, increment=0.5, textvariable=self.min_delta_var, width=8, font=("Consolas", 11), command=self.redetect).pack(side="left")
+        ttk.Spinbox(delta_row, from_=0.1, to=20.0, increment=0.1, textvariable=self.min_delta_var, width=8, font=("Consolas", 11), command=self.redetect).pack(side="left")
         ttk.Button(delta_row, text="重新偵測", style="BandTool.TButton", command=self.redetect).pack(side="left", padx=(10, 0))
 
         self.auto_crop_var = tk.BooleanVar(value=True)
@@ -96,6 +101,8 @@ class BandDetectorWindow(tk.Toplevel):
         ttk.Separator(panel).pack(fill="x", padx=20, pady=10)
         self.summary_label = tk.Label(panel, text="尚未載入照片", font=("Microsoft JhengHei UI", 11, "bold"), bg="white", fg="#146c94", justify="left", wraplength=290, anchor="w")
         self.summary_label.pack(fill="x", padx=20)
+        self.quality_label = tk.Label(panel, text="", font=("Microsoft JhengHei UI", 9), bg="white", fg="#5c6973", justify="left", wraplength=290, anchor="w")
+        self.quality_label.pack(fill="x", padx=20, pady=(4, 0))
 
         list_frame = tk.Frame(panel, bg="white")
         list_frame.pack(fill="both", expand=True, padx=16, pady=(8, 4))
@@ -141,6 +148,7 @@ class BandDetectorWindow(tk.Toplevel):
                 AXIS_CHOICES[self.axis_var.get()],
                 float(self.min_delta_var.get()),
                 auto_crop=bool(self.auto_crop_var.get()),
+                sensitivity=float(self.sensitivity_var.get()),
             )
         except (ValueError, tk.TclError) as exc:
             messagebox.showerror("偵測失敗", str(exc), parent=self)
@@ -215,6 +223,13 @@ class BandDetectorWindow(tk.Toplevel):
         if detection["auto_cropped"]:
             summary += "\n（虛線為自動裁出的樣品範圍）"
         self.summary_label.configure(text=summary)
+
+        quality = detection["quality"]
+        detail = f"最小段差 ΔE00 {quality['separation']:.2f}／段內漂移 {quality['drift']:.2f}／雜訊 {quality['grain']:.2f}"
+        if quality["reliable"]:
+            self.quality_label.configure(text=detail, fg="#5c6973")
+        else:
+            self.quality_label.configure(text=f"⚠ {quality['warning']}\n{detail}\n結果僅供參考，建議改善打光或改用無壓縮格式重拍。", fg="#b34a39")
 
         for band in detection["bands"]:
             selected = self.selected_band == band["index"]
