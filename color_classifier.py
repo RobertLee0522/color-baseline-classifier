@@ -12,6 +12,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
@@ -19,6 +20,16 @@ DEFAULT_ROI = (0.35, 0.35, 0.65, 0.65)
 GRADE_LABEL_PATTERN = re.compile(r"\d+(?:-\d+)?$")
 POSITION_NAMES = {"upper": "上半", "lower": "下半"}
 ROI_CONFIG_FILENAME = "roi_config.json"
+
+DEFAULT_BAND_ROI = (0.02, 0.02, 0.98, 0.98)
+BAND_MERGE_DELTA_E = 0.5
+BAND_EDGE_SENSITIVITY = 10.0
+BAND_EDGE_FLOOR = 0.3
+BAND_SPREAD_FLOOR = 0.05
+BAND_MIN_FRACTION = 0.025
+BAND_INSET_RATIO = 0.18
+BAND_CROSS_INSET_RATIO = 0.12
+AXIS_NAMES = {"x": "橫向並排（直條）", "y": "縱向堆疊（橫條）"}
 
 
 def read_image(path: Path) -> np.ndarray:
@@ -67,6 +78,67 @@ def lab_measurement(image: np.ndarray, roi: tuple[float, float, float, float]) -
     median = np.median(clean, axis=0)
     mad = np.median(np.abs(clean - median), axis=0)
     return median, mad, int(clean.shape[0])
+
+
+def delta_e_2000(lab1: np.ndarray | list[float], lab2: np.ndarray | list[float]) -> float:
+    """CIEDE2000 colour difference between two CIE Lab points.
+
+    CIE76 (plain Euclidean Lab distance) is not perceptually uniform, so the same
+    numeric difference means different things in the blue, dark and saturated
+    regions. Grading compares differences measured on different colours, so the
+    metric has to be comparable across hues.
+    """
+    l1, a1, b1 = (float(value) for value in lab1)
+    l2, a2, b2 = (float(value) for value in lab2)
+
+    c1 = np.hypot(a1, b1)
+    c2 = np.hypot(a2, b2)
+    c_mean = (c1 + c2) / 2
+    g = 0.5 * (1 - np.sqrt(c_mean**7 / (c_mean**7 + 25.0**7))) if c_mean > 0 else 0.0
+    a1p, a2p = (1 + g) * a1, (1 + g) * a2
+    c1p, c2p = np.hypot(a1p, b1), np.hypot(a2p, b2)
+
+    h1p = np.degrees(np.arctan2(b1, a1p)) % 360 if (a1p or b1) else 0.0
+    h2p = np.degrees(np.arctan2(b2, a2p)) % 360 if (a2p or b2) else 0.0
+
+    delta_lp = l2 - l1
+    delta_cp = c2p - c1p
+    if c1p * c2p == 0:
+        delta_hp = 0.0
+    else:
+        delta_hp = h2p - h1p
+        delta_hp -= 360 * round(delta_hp / 360)
+    delta_big_hp = 2 * np.sqrt(c1p * c2p) * np.sin(np.radians(delta_hp / 2))
+
+    lp_mean = (l1 + l2) / 2
+    cp_mean = (c1p + c2p) / 2
+    if c1p * c2p == 0:
+        hp_mean = h1p + h2p
+    elif abs(h1p - h2p) <= 180:
+        hp_mean = (h1p + h2p) / 2
+    elif h1p + h2p < 360:
+        hp_mean = (h1p + h2p + 360) / 2
+    else:
+        hp_mean = (h1p + h2p - 360) / 2
+
+    t = (
+        1
+        - 0.17 * np.cos(np.radians(hp_mean - 30))
+        + 0.24 * np.cos(np.radians(2 * hp_mean))
+        + 0.32 * np.cos(np.radians(3 * hp_mean + 6))
+        - 0.20 * np.cos(np.radians(4 * hp_mean - 63))
+    )
+    s_l = 1 + (0.015 * (lp_mean - 50) ** 2) / np.sqrt(20 + (lp_mean - 50) ** 2)
+    s_c = 1 + 0.045 * cp_mean
+    s_h = 1 + 0.015 * cp_mean * t
+    r_t = -2 * np.sqrt(cp_mean**7 / (cp_mean**7 + 25.0**7)) * np.sin(
+        np.radians(60 * np.exp(-(((hp_mean - 275) / 25) ** 2)))
+    ) if cp_mean > 0 else 0.0
+
+    term_l = delta_lp / s_l
+    term_c = delta_cp / s_c
+    term_h = delta_big_hp / s_h
+    return float(np.sqrt(term_l**2 + term_c**2 + term_h**2 + r_t * term_c * term_h))
 
 
 def lab_to_rgb(lab: np.ndarray | list[float]) -> list[int]:
@@ -122,6 +194,283 @@ def standard_block_rois(
     return split_y, split_score, rois
 
 
+def find_sample_area(
+    image: np.ndarray,
+    roi: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Shrink the working area to the sample, dropping the surrounding background.
+
+    Background matters more than it looks: the background-to-sample edge is the
+    strongest step in the picture, so left in, it is read as a band boundary and
+    can even decide the layout orientation. The surrounding frame of the working
+    area is taken as the background colour, and rows and columns that are mostly
+    unlike it bound the sample. A sample that already fills the frame leaves
+    nearly every row and column occupied, so the area is returned unchanged.
+    """
+    height, width = image.shape[:2]
+    x1, y1 = round(roi[0] * width), round(roi[1] * height)
+    x2, y2 = round(roi[2] * width), round(roi[3] * height)
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        raise ValueError("Working area does not contain pixels")
+    lab = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+    crop_height, crop_width = lab.shape[:2]
+    edge = max(2, round(0.03 * min(crop_height, crop_width)))
+    ring = np.zeros((crop_height, crop_width), dtype=bool)
+    ring[:edge] = ring[-edge:] = True
+    ring[:, :edge] = ring[:, -edge:] = True
+
+    # Fit the background as a smooth surface rather than one colour: real
+    # lighting falls off across the frame, and a flat background estimate would
+    # then read as "unlike background" on the dim side and swallow the sample.
+    ys, xs = np.mgrid[0:crop_height, 0:crop_width]
+    xs = xs / max(crop_width - 1, 1)
+    ys = ys / max(crop_height - 1, 1)
+    basis = np.stack([np.ones_like(xs), xs, ys, xs * ys, xs**2, ys**2], axis=-1)
+    coefficients, *_ = np.linalg.lstsq(basis[ring], lab[ring], rcond=None)
+    distance = np.linalg.norm(lab - basis @ coefficients, axis=2)
+    unlike_background = distance > max(4.0, 0.25 * float(np.quantile(distance, 0.99)))
+
+    rows = np.flatnonzero(unlike_background.mean(axis=1) > 0.5)
+    columns = np.flatnonzero(unlike_background.mean(axis=0) > 0.5)
+    if rows.size < 0.15 * crop_height or columns.size < 0.15 * crop_width:
+        return roi
+    margin_y = max(1, round(0.02 * (rows[-1] - rows[0])))
+    margin_x = max(1, round(0.02 * (columns[-1] - columns[0])))
+    return (
+        (x1 + columns[0] + margin_x) / width,
+        (y1 + rows[0] + margin_y) / height,
+        (x1 + columns[-1] - margin_x + 1) / width,
+        (y1 + rows[-1] - margin_y + 1) / height,
+    )
+
+
+def band_profile(lab_crop: np.ndarray, axis: str) -> np.ndarray:
+    """Collapse the working area to one colour per column ('x') or per row ('y')."""
+    return np.median(lab_crop, axis=0 if axis == "x" else 1)
+
+
+def step_scores(profile: np.ndarray, window: int, gap: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Colour step at every position, and how significant that step is.
+
+    The gap skips the transition pixels themselves, which are a blend of the two
+    neighbours and would otherwise blunt the peak.
+
+    Significance divides the step by the spread inside the two windows being
+    compared, which is what separates a boundary from a lighting gradient. A
+    gradient produces a step *and* a proportional spread within each window, so
+    its ratio stays low however steep it is, while a real boundary sits between
+    two flat runs and its ratio is large even when the two colours are close.
+    """
+    segment = window - gap
+    count = profile.shape[0]
+    if segment < 1 or count < 2 * window + 1:
+        return np.zeros(0), np.zeros(0), np.zeros(0, dtype=int)
+    windows = sliding_window_view(profile, segment, axis=0)
+    medians = np.median(windows, axis=-1)
+    spread = np.linalg.norm(np.median(np.abs(windows - medians[..., None]), axis=-1), axis=1)
+    positions = np.arange(window, count - window + 1)
+    left, right = positions - window, positions + gap
+    steps = np.linalg.norm(medians[right] - medians[left], axis=1)
+    # Quantisation makes a clean run's spread exactly zero, which would rank a
+    # meaningless step as infinitely significant, so the divisor gets a floor.
+    local = spread[left] + spread[right]
+    return steps, steps / np.maximum(local, max(BAND_SPREAD_FLOOR, 0.5 * float(np.median(local)))), positions
+
+
+def find_band_edges(
+    steps: np.ndarray,
+    significance: np.ndarray,
+    positions: np.ndarray,
+    min_band: int,
+    threshold: float,
+    floor: float,
+) -> list[int]:
+    """Take the most significant steps first, keeping them at least one band apart.
+
+    The floor keeps a perfectly flat strip from promoting meaningless steps: with
+    no spread at all, any step is infinitely significant.
+    """
+    edges: list[int] = []
+    for index in np.argsort(significance)[::-1]:
+        if significance[index] < threshold:
+            break
+        if steps[index] < floor:
+            continue
+        position = int(positions[index])
+        if all(abs(position - edge) >= min_band for edge in edges):
+            edges.append(position)
+    return sorted(edges)
+
+
+def band_drift(profile: np.ndarray, bounds: tuple[int, int]) -> float:
+    """How much a band's own colour shifts from one end of itself to the other.
+
+    A band should be one colour. Drift means the lighting falls across it, and
+    once drift approaches the difference between neighbouring bands, no detector
+    can tell a boundary from the slope.
+    """
+    start, end = bounds
+    third = max(1, (end - start) // 3)
+    near = np.median(profile[start : start + third], axis=0)
+    far = np.median(profile[end - third : end], axis=0)
+    return delta_e_2000(near, far)
+
+
+def band_quality(
+    bands: list[dict],
+    steps: np.ndarray,
+    positions: np.ndarray,
+    edges: list[int],
+    min_band: int,
+) -> dict:
+    """Judge whether the bands are separated by more than the photo's own noise.
+
+    Two things masquerade as boundaries: lighting sloping across a band, and
+    grain or compression inside it. When either is comparable to the difference
+    between neighbouring bands the result cannot be trusted however the
+    thresholds are set, and saying so is more use than a confident wrong answer.
+    """
+    differences = [band["delta_e_to_next"] for band in bands if band["delta_e_to_next"] is not None]
+    separation = min(differences) if differences else 0.0
+    drift = max((band["drift"] for band in bands), default=0.0)
+    off_edge = steps[[all(abs(int(position) - edge) >= min_band for edge in edges) for position in positions]] if edges else steps
+    grain = float(np.quantile(off_edge, 0.90)) if off_edge.size else 0.0
+    # A single band has nothing to be separated from, so there is nothing to doubt.
+    reliable = not differences or separation >= 2 * max(drift, grain)
+    return {
+        "separation": round(separation, 3),
+        "drift": round(drift, 3),
+        "grain": round(grain, 3),
+        "reliable": reliable,
+        "warning": None if reliable or not differences else (
+            "光線不均：色段內部本身的顏色變化已接近段與段的差異" if drift >= grain
+            else "雜訊或壓縮過重：段內的顏色跳動已接近段與段的差異"
+        ),
+    }
+
+
+def band_roi(
+    bounds: tuple[int, int],
+    axis: str,
+    roi: tuple[float, float, float, float],
+    size: tuple[int, int],
+    inset: float,
+) -> tuple[float, float, float, float]:
+    """Turn a band's extent along the profile into an image-fraction ROI.
+
+    Each band is inset from its own edges so the measured area stays clear of the
+    transitions, and inset on the cross axis to avoid the strip's outer edges.
+    """
+    width, height = size
+    start, end = bounds
+    pad = max(round(inset * (end - start)), 1)
+    if (end - start) - 2 * pad < 2:
+        pad = max(((end - start) - 2) // 2, 0)
+    near, far = start + pad, end - pad
+    if axis == "x":
+        origin = round(roi[0] * width)
+        cross_pad = BAND_CROSS_INSET_RATIO * (roi[3] - roi[1])
+        return ((origin + near) / width, roi[1] + cross_pad, (origin + far) / width, roi[3] - cross_pad)
+    origin = round(roi[1] * height)
+    cross_pad = BAND_CROSS_INSET_RATIO * (roi[2] - roi[0])
+    return (roi[0] + cross_pad, (origin + near) / height, roi[2] - cross_pad, (origin + far) / height)
+
+
+def detect_colour_bands(
+    image: np.ndarray,
+    roi: tuple[float, float, float, float] = DEFAULT_BAND_ROI,
+    axis: str = "auto",
+    merge_delta_e: float = BAND_MERGE_DELTA_E,
+    inset: float = BAND_INSET_RATIO,
+    auto_crop: bool = True,
+    sensitivity: float = BAND_EDGE_SENSITIVITY,
+) -> dict:
+    """Split a multi-band sample into its colour segments and frame each one.
+
+    Works for strips laid out either way round: the axis carrying the bands is
+    the one with the stronger colour step, because collapsing across the bands
+    leaves a flat profile while collapsing along them does not.
+
+    Whether a step is a real boundary is judged against the noise inside the
+    bands rather than against a fixed colour difference. A step of 1 is a
+    boundary on a clean strip and is nothing on a grainy one, so an absolute
+    threshold either misses the subtle same-hue boundaries that a light-to-dark
+    ramp is made of, or invents boundaries in noise.
+    """
+    height, width = image.shape[:2]
+    given_roi = roi
+    if auto_crop:
+        roi = find_sample_area(image, roi)
+    x1, y1 = round(roi[0] * width), round(roi[1] * height)
+    x2, y2 = round(roi[2] * width), round(roi[3] * height)
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        raise ValueError("Working area does not contain pixels")
+    lab_crop = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+
+    measured = {}
+    for candidate in ("x", "y"):
+        profile = band_profile(lab_crop, candidate)
+        count = profile.shape[0]
+        min_band = max(3, round(BAND_MIN_FRACTION * count))
+        # Keep both comparison windows inside one band, or a narrow band's own
+        # width would blunt the very step that marks its edge.
+        window = max(4, min(round(0.02 * count), max(4, min_band // 2)))
+        steps, significance, positions = step_scores(profile, window, max(1, round(0.3 * window)))
+        # Only steps big enough to mean anything get to speak for their axis.
+        real = significance[steps >= BAND_EDGE_FLOOR]
+        measured[candidate] = (profile, steps, significance, positions, min_band, float(real.max(initial=0.0)))
+    if axis == "auto":
+        axis = max(("x", "y"), key=lambda candidate: measured[candidate][5])
+    elif axis not in ("x", "y"):
+        raise ValueError(f"Unknown band axis: {axis}")
+    profile, steps, significance, positions, min_band, best_significance = measured[axis]
+
+    count = profile.shape[0]
+    edges = find_band_edges(steps, significance, positions, min_band, sensitivity, BAND_EDGE_FLOOR)
+    bounds = [(start, end) for start, end in zip([0, *edges], [*edges, count])]
+
+    def measure(extent: tuple[int, int]) -> dict:
+        return colour_measurement(image, band_roi(extent, axis, roi, (width, height), inset))
+
+    bands = [measure(extent) for extent in bounds]
+    # Neighbours that are not actually different colours are one band that the
+    # step detector split; merging by CIEDE2000 is what decides how many bands
+    # there really are, so the edge threshold above can stay permissive.
+    while len(bands) > 1:
+        deltas = [delta_e_2000(bands[i]["lab"], bands[i + 1]["lab"]) for i in range(len(bands) - 1)]
+        closest = int(np.argmin(deltas))
+        if deltas[closest] >= merge_delta_e:
+            break
+        bounds[closest : closest + 2] = [(bounds[closest][0], bounds[closest + 1][1])]
+        bands[closest : closest + 2] = [measure(bounds[closest])]
+
+    for index, band in enumerate(bands):
+        band["index"] = index + 1
+        band["name"] = f"第{index + 1}段"
+        band["extent"] = [round(bounds[index][0] / count, 6), round(bounds[index][1] / count, 6)]
+        band["drift"] = round(band_drift(profile, bounds[index]), 3)
+        following = bands[index + 1] if index + 1 < len(bands) else None
+        band["delta_e_to_next"] = round(delta_e_2000(band["lab"], following["lab"]), 3) if following else None
+
+    quality = band_quality(bands, steps, positions, edges, min_band)
+    return {
+        "axis": axis,
+        "axis_name": AXIS_NAMES[axis],
+        "working_roi": [round(float(value), 6) for value in given_roi],
+        "sample_roi": [round(float(value), 6) for value in roi],
+        "auto_cropped": bool(auto_crop and tuple(roi) != tuple(given_roi)),
+        "band_count": len(bands),
+        "edge_peak": round(float(steps.max(initial=0.0)), 4),
+        "best_significance": round(best_significance, 2),
+        "sensitivity": sensitivity,
+        "quality": quality,
+        "merge_delta_e": merge_delta_e,
+        "bands": bands,
+    }
+
+
 def validate_block_rois(rois: dict[str, list[float] | tuple[float, ...]]) -> dict[str, tuple[float, float, float, float]]:
     validated = {}
     for position in ("upper", "lower"):
@@ -161,12 +510,11 @@ def load_roi_config(source: Path) -> dict[str, dict[str, tuple[float, float, flo
     return {name: validate_block_rois(entry) for name, entry in images.items()}
 
 
-def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], position: str) -> dict:
+def colour_measurement(image: np.ndarray, roi: tuple[float, float, float, float]) -> dict:
+    """Robust colour of one region, in every representation the callers report."""
     median, mad, pixels = lab_measurement(image, roi)
     rgb = lab_to_rgb(median)
     return {
-        "position": position,
-        "position_name": POSITION_NAMES[position],
         "roi": [round(float(value), 6) for value in roi],
         "lab": [round(float(value), 4) for value in median],
         "lab_mad": [round(float(value), 4) for value in mad],
@@ -176,15 +524,37 @@ def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], 
     }
 
 
+def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], position: str) -> dict:
+    return {
+        "position": position,
+        "position_name": POSITION_NAMES[position],
+        **colour_measurement(image, roi),
+    }
+
+
+def measure_pair(
+    image: np.ndarray,
+    rois: dict[str, tuple[float, float, float, float]],
+) -> tuple[list[dict], float]:
+    """Measure the upper/lower blocks and the CIEDE2000 difference between them.
+
+    That difference is the quantity a grade actually describes, and unlike an
+    absolute colour it stays meaningful when the sample is a different colour
+    from the reference cards.
+    """
+    blocks = [measurement_dict(image, rois[position], position) for position in ("upper", "lower")]
+    return blocks, delta_e_2000(blocks[0]["lab"], blocks[1]["lab"])
+
+
 def colour_difference(upper: dict, lower: dict) -> dict:
-    """Return the signed upper-minus-lower difference and total CIE76 colour difference."""
+    """Return the signed upper-minus-lower difference and CIEDE2000 colour difference."""
     upper_lab = np.asarray(upper["lab"], dtype=float)
     lower_lab = np.asarray(lower["lab"], dtype=float)
     upper_rgb = np.asarray(upper["rgb"], dtype=int)
     lower_rgb = np.asarray(lower["rgb"], dtype=int)
     delta_lab = upper_lab - lower_lab
     delta_rgb = upper_rgb - lower_rgb
-    delta_e = float(np.linalg.norm(delta_lab))
+    delta_e = delta_e_2000(upper_lab, lower_lab)
     delta_l = float(delta_lab[0])
     if abs(delta_l) < 0.5:
         lightness_direction = "A、B 明暗接近"
@@ -233,12 +603,8 @@ def sample_band_comparison(
     pair_candidates = []
     for reference in references:
         standard_blocks = {block["position"]: block for block in reference["blocks"]}
-        upper_distance = float(np.linalg.norm(
-            np.asarray(blocks[0]["lab"], dtype=float) - np.asarray(standard_blocks["upper"]["lab"], dtype=float)
-        ))
-        lower_distance = float(np.linalg.norm(
-            np.asarray(blocks[1]["lab"], dtype=float) - np.asarray(standard_blocks["lower"]["lab"], dtype=float)
-        ))
+        upper_distance = delta_e_2000(blocks[0]["lab"], standard_blocks["upper"]["lab"])
+        lower_distance = delta_e_2000(blocks[1]["lab"], standard_blocks["lower"]["lab"])
         standard_difference = colour_difference(standard_blocks["upper"], standard_blocks["lower"])
         relationship_delta_e = float(np.linalg.norm(
             sample_delta_vector - np.asarray(standard_difference["delta_lab"], dtype=float)
@@ -313,14 +679,16 @@ def make_record(
     detected_split_y, split_score, detected_rois = standard_block_rois(image, sample_roi)
     rois = configured_rois or detected_rois
     split_y = (rois["upper"][3] + rois["lower"][1]) / 2 if configured_rois else detected_split_y
+    blocks, pair_delta_e = measure_pair(image, rois)
     return {
         "label": path.stem,
         "value": grade_value(path.stem),
         "source": path.name,
         "split_y": round(split_y, 6),
-        "split_delta_e": round(split_score, 4),
+        "split_score": round(split_score, 4),
+        "pair_delta_e": round(pair_delta_e, 4),
         "roi_source": "manual" if configured_rois else "automatic",
-        "blocks": [measurement_dict(image, rois[position], position) for position in ("upper", "lower")],
+        "blocks": blocks,
     }
 
 
@@ -343,12 +711,69 @@ def save_standard_preview(path: Path, record: dict) -> None:
     upper, lower = record["blocks"]
     font_scale = max(0.65, width / 1750)
     thickness = max(2, width // 750)
-    cv2.putText(canvas, f"STANDARD GROUP {record['label']}   |   split Y: {record['split_y']:.3f}", (24, height + 38), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
+    cv2.putText(canvas, f"STANDARD GROUP {record['label']}   |   split Y: {record['split_y']:.3f}   |   PAIR dE00: {record['pair_delta_e']:.2f}", (24, height + 38), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
     upper_text = f"UPPER RGB({upper['rgb'][0]}, {upper['rgb'][1]}, {upper['rgb'][2]}) {upper['hex']}   Lab {upper['lab'][0]:.2f}, {upper['lab'][1]:.2f}, {upper['lab'][2]:.2f}"
     lower_text = f"LOWER RGB({lower['rgb'][0]}, {lower['rgb'][1]}, {lower['rgb'][2]}) {lower['hex']}   Lab {lower['lab'][0]:.2f}, {lower['lab'][1]:.2f}, {lower['lab'][2]:.2f}"
     cv2.putText(canvas, upper_text, (24, height + 82), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
     cv2.putText(canvas, lower_text, (24, height + 126), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (44, 71, 88), thickness, cv2.LINE_AA)
     write_image(path.with_name(f"preview_{path.name}"), canvas)
+
+
+def save_band_preview(path: Path, image: np.ndarray, detection: dict) -> Path:
+    """Draw the generated frames on the sample and strip the colours underneath."""
+    canvas_image = image.copy()
+    height, width = canvas_image.shape[:2]
+    thickness = max(2, min(width, height) // 300)
+    for band in detection["bands"]:
+        x1, y1, x2, y2 = band["roi"]
+        left_top = (round(x1 * width), round(y1 * height))
+        right_bottom = (round(x2 * width), round(y2 * height))
+        cv2.rectangle(canvas_image, left_top, right_bottom, (60, 220, 60), thickness)
+        cv2.putText(canvas_image, str(band["index"]), (left_top[0] + 6, left_top[1] + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (60, 220, 60), thickness, cv2.LINE_AA)
+
+    strip_height = max(96, height // 8)
+    canvas = np.full((height + strip_height, width, 3), 255, dtype=np.uint8)
+    canvas[:height] = canvas_image
+    cell = width / len(detection["bands"])
+    for index, band in enumerate(detection["bands"]):
+        left, right = round(index * cell), round((index + 1) * cell)
+        canvas[height:, left:right] = np.array(band["rgb"][::-1], dtype=np.uint8)
+        text_colour = (255, 255, 255) if sum(band["rgb"]) / 3 < 135 else (24, 38, 48)
+        scale = max(0.4, width / 2600)
+        cv2.putText(canvas, f"{band['index']}", (left + 8, height + 28), cv2.FONT_HERSHEY_SIMPLEX, scale * 1.4, text_colour, max(1, thickness // 2), cv2.LINE_AA)
+        cv2.putText(canvas, band["hex"], (left + 8, height + strip_height - 14), cv2.FONT_HERSHEY_SIMPLEX, scale, text_colour, max(1, thickness // 2), cv2.LINE_AA)
+    output = path.with_name(f"bands_{path.stem}.png")
+    write_image(output, canvas)
+    return output
+
+
+def detect_bands(args: argparse.Namespace) -> int:
+    path = Path(args.image)
+    image = read_image(path)
+    detection = detect_colour_bands(image, args.roi, args.axis, args.min_delta, auto_crop=not args.no_auto_crop, sensitivity=args.sensitivity)
+    detection["image"] = str(path)
+    if not args.no_preview:
+        detection["preview"] = str(save_band_preview(path, image, detection))
+    if args.json:
+        print(json.dumps(detection, ensure_ascii=False, indent=2))
+        return 0
+    count = detection["band_count"]
+    print(f"Layout: {detection['axis_name']} | {count} band{'s' if count != 1 else ''}")
+    print(f"Edges: strongest step {detection['edge_peak']:.2f} | best significance {detection['best_significance']:.1f} (threshold {detection['sensitivity']:.1f})")
+    quality = detection["quality"]
+    print(f"Quality: separation {quality['separation']:.2f} vs drift {quality['drift']:.2f} / grain {quality['grain']:.2f}"
+          + ("" if quality["reliable"] else "  <-- UNRELIABLE"))
+    if quality["warning"]:
+        print(f"  {quality['warning']}")
+    if detection["auto_cropped"]:
+        print("Sample area: " + ", ".join(f"{value:.3f}" for value in detection["sample_roi"]))
+    for band in detection["bands"]:
+        roi_text = ", ".join(f"{value:.3f}" for value in band["roi"])
+        gap = f" | dE00 to next {band['delta_e_to_next']:.2f}" if band["delta_e_to_next"] is not None else ""
+        print(f"  {band['name']}: RGB {band['rgb']} {band['hex']} | ROI {roi_text}{gap}")
+    if "preview" in detection:
+        print(f"Preview: {detection['preview']}")
+    return 0
 
 
 def build_database(args: argparse.Namespace) -> int:
@@ -362,13 +787,14 @@ def build_database(args: argparse.Namespace) -> int:
     roi_config = load_roi_config(source)
     records = [make_record(path, args.roi, roi_config.get(path.name)) for path in paths]
     database = {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "colour_space": "CIE Lab (D65 / sRGB image conversion)",
-        "comparison": "CIE76 Delta E",
+        "comparison": "CIEDE2000 Delta E between the upper and lower block of each pair",
         "roi": list(args.roi),
         "standard_method": {
             "description": "Use saved manual ROIs when available; otherwise detect each reference image's horizontal boundary and measure upper/lower blocks separately.",
+            "grading_quantity": "Each group stores pair_delta_e, the CIEDE2000 difference between its own two blocks. A sample is graded by how closely its own pair difference matches those, so grading does not require the sample to be the same colour as the reference cards.",
             "manual_config": ROI_CONFIG_FILENAME,
             "boundary_search_y": [0.40, 0.62],
             "boundary_gap": 0.012,
@@ -378,7 +804,7 @@ def build_database(args: argparse.Namespace) -> int:
         "capture_protocol": {
             "required": [
                 "Use the same camera, lens distance, lighting, exposure and white balance as the reference photos.",
-                "Place a single new sample so it fully covers the centre ROI.",
+                "Photograph the sample as two blocks in one frame, laid out like the reference cards.",
                 "For absolute colour accuracy, include a calibrated grey card or colour checker in every image.",
             ],
             "note": "Without calibrated capture, results are repeatable photo-based grades, not laboratory colour measurements.",
@@ -409,14 +835,30 @@ def build_database(args: argparse.Namespace) -> int:
         "3. 避開分界後，分別量測上半與下半色塊並保存兩組 Lab。\n"
         "4. preview_*.png 會畫出兩個量測框，只供檢查，不會納入標準色。\n"
         "5. 每區排除距初始 Lab 中位數最遠的 15% 像素，再取中位數。\n"
-        "6. 新樣品會與所有群組的上下色塊逐一計算 Delta E。\n",
+        "6. 每組會算出上下色塊之間的 CIEDE2000 色差（pair_delta_e），這才是色段刻度。\n"
+        "7. 新樣品同樣拍成上下兩塊，用它自己的色差去對這條刻度，因此樣品顏色不必和標準相同。\n",
         encoding="utf-8",
     )
     print(f"Created {output} with {len(records)} groups and {len(records) * 2} colour blocks.")
     for record in records:
-        upper, lower = record["blocks"]
-        print(f"  {record['label']:>4} [{record['roi_source']}]: upper {upper['lab']} | lower {lower['lab']}")
+        print(f"  {record['label']:>4} [{record['roi_source']}]: pair dE00 {record['pair_delta_e']:.3f}")
     return 0
+
+
+def nearest_standard_block(lab: list[float], references: list[dict]) -> dict:
+    """Closest absolute standard colour; a capture sanity check, not the grade."""
+    matches = (
+        {
+            "label": reference["label"],
+            "position": block["position"],
+            "match_label": f"{reference['label']}／{block['position_name']}",
+            "delta_e": delta_e_2000(lab, block["lab"]),
+        }
+        for reference in references
+        for block in reference["blocks"]
+    )
+    closest = min(matches, key=lambda item: item["delta_e"])
+    return {**closest, "delta_e": round(closest["delta_e"], 3)}
 
 
 def classify_image(
@@ -424,86 +866,100 @@ def classify_image(
     database_path: Path,
     sample_band_rois: dict[str, list[float] | tuple[float, ...]] | None = None,
 ) -> dict:
-    """Compare one central sample colour with every standard upper/lower block."""
+    """Grade one two-block sample by its own colour difference, not its colour.
+
+    The sample's upper/lower CIEDE2000 difference is placed on the scale formed
+    by the reference groups' own pair differences, so a sample of any colour can
+    be graded against the same standards.
+    """
     database = json.loads(database_path.read_text(encoding="utf-8"))
-    if database.get("schema_version") != 2:
+    if database.get("schema_version") != 3:
         raise ValueError("Colour database is outdated; rebuild it from goldenbaseline")
     roi = tuple(database["roi"])
     image = read_image(image_path)
-    lab, mad, pixels = lab_measurement(image, roi)
-    sample_rgb = lab_to_rgb(lab)
+    if sample_band_rois:
+        rois = validate_sample_band_rois(sample_band_rois)
+        split_score = 1.0
+        roi_source = "manual"
+    else:
+        try:
+            _, split_score, rois = standard_block_rois(image, roi)
+            roi_source = "automatic"
+        except ValueError as exc:
+            raise ValueError(f"Sample photo must show two colour blocks like the reference cards: {exc}") from exc
+    blocks, sample_delta_e = measure_pair(image, rois)
     band_comparison = sample_band_comparison(image, roi, database["references"], sample_band_rois)
-    candidates = []
-    for reference in database["references"]:
-        for block in reference["blocks"]:
-            distance = float(np.linalg.norm(lab - np.asarray(block["lab"], dtype=float)))
-            match_label = f"{reference['label']}／{block['position_name']}"
-            candidates.append({
+
+    candidates = sorted(
+        (
+            {
                 "label": reference["label"],
                 "value": reference["value"],
-                "position": block["position"],
-                "position_name": block["position_name"],
-                "match_label": match_label,
-                "delta_e": distance,
-            })
-    candidates.sort(key=lambda item: item["delta_e"])
+                "standard_delta_e": reference["pair_delta_e"],
+                "gap": abs(sample_delta_e - reference["pair_delta_e"]),
+            }
+            for reference in database["references"]
+        ),
+        key=lambda item: item["gap"],
+    )
     best = candidates[0]
     second = candidates[1] if len(candidates) > 1 else None
-    group_candidates = {}
-    for candidate in candidates:
-        current = group_candidates.get(candidate["label"])
-        if current is None or candidate["delta_e"] < current["delta_e"]:
-            group_candidates[candidate["label"]] = candidate
-    nearest_groups = sorted(group_candidates.values(), key=lambda item: item["delta_e"])
-    first_group = nearest_groups[0]
-    second_group = nearest_groups[1] if len(nearest_groups) > 1 else first_group
-    distance_sum = first_group["delta_e"] + second_group["delta_e"]
-    if distance_sum <= 1e-9:
-        estimated_value = (first_group["value"] + second_group["value"]) / 2
+
+    scale_points = sorted(database["references"], key=lambda item: item["pair_delta_e"])
+    scale_deltas = [reference["pair_delta_e"] for reference in scale_points]
+    scale_values = [reference["value"] for reference in scale_points]
+    estimated_value = float(np.interp(sample_delta_e, scale_deltas, scale_values))
+    index = int(np.searchsorted(scale_deltas, sample_delta_e))
+    bracket = sorted(
+        (scale_points[min(max(index - 1, 0), len(scale_points) - 1)], scale_points[min(index, len(scale_points) - 1)]),
+        key=lambda item: item["value"],
+    )
+
+    if sample_delta_e < scale_deltas[0] - 1.0:
+        out_of_range = "below"
+    elif sample_delta_e > scale_deltas[-1] + 1.0:
+        out_of_range = "above"
     else:
-        estimated_value = (
-            first_group["value"] * second_group["delta_e"]
-            + second_group["value"] * first_group["delta_e"]
-        ) / distance_sum
-    lower_group, upper_group = sorted((first_group, second_group), key=lambda item: item["value"])
-    separation = (second["delta_e"] - best["delta_e"]) if second else float("inf")
-    confidence = "high" if separation >= 2.0 else "medium" if separation >= 0.7 else "low"
+        out_of_range = None
+
+    # A photo with no boundary at all and a photo of a flawless sample both look
+    # flat, so this cannot be resolved from the image; report the ambiguity
+    # instead of erroring out on a legitimate top-grade sample. The weakest
+    # reference card sets the floor for what a real boundary looks like here.
+    weakest_reference = min(reference["split_score"] for reference in database["references"])
+    weak_boundary = split_score < 0.5 * weakest_reference
+
+    separation = (second["gap"] - best["gap"]) if second else float("inf")
+    if out_of_range or weak_boundary:
+        confidence = "low"
+    else:
+        confidence = "high" if separation >= 1.0 else "medium" if separation >= 0.35 else "low"
+
     return {
         "image": str(image_path),
         "grade": best["label"],
-        "block_position": best["position"],
-        "block_position_name": best["position_name"],
-        "match_label": best["match_label"],
-        "sample_rgb": sample_rgb,
-        "sample_hex": rgb_to_hex(sample_rgb),
-        "standard_rgb": next(
-            block["rgb"]
-            for reference in database["references"] if reference["label"] == best["label"]
-            for block in reference["blocks"] if block["position"] == best["position"]
-        ),
-        "standard_hex": next(
-            block["hex"]
-            for reference in database["references"] if reference["label"] == best["label"]
-            for block in reference["blocks"] if block["position"] == best["position"]
-        ),
-        "delta_e": round(best["delta_e"], 3),
+        "sample_delta_e": round(sample_delta_e, 3),
+        "standard_delta_e": round(best["standard_delta_e"], 3),
+        "delta_gap": round(best["gap"], 3),
+        "split_score": round(split_score, 4),
         "confidence": confidence,
-        "boundary_candidate": second["match_label"] if second and confidence != "high" else None,
+        "out_of_range": out_of_range,
+        "weak_boundary": weak_boundary,
+        "boundary_candidate": second["label"] if second and confidence != "high" else None,
         "scale": {
-            "estimated_value": round(float(estimated_value), 3),
-            "lower_label": lower_group["label"],
-            "lower_value": lower_group["value"],
-            "upper_label": upper_group["label"],
-            "upper_value": upper_group["value"],
-            "closest_group": first_group["label"],
-            "closest_group_delta_e": round(first_group["delta_e"], 3),
-            "second_group": second_group["label"],
-            "second_group_delta_e": round(second_group["delta_e"], 3),
+            "estimated_value": round(estimated_value, 3),
+            "lower_label": bracket[0]["label"],
+            "lower_value": bracket[0]["value"],
+            "upper_label": bracket[1]["label"],
+            "upper_value": bracket[1]["value"],
+            "closest_group": best["label"],
+            "closest_group_gap": round(best["gap"], 3),
+            "second_group": second["label"] if second else best["label"],
+            "second_group_gap": round(second["gap"], 3) if second else round(best["gap"], 3),
         },
-        "measured_lab": [round(float(value), 4) for value in lab],
-        "lab_mad": [round(float(value), 4) for value in mad],
-        "sampled_pixels": pixels,
-        "nearest": [{**item, "delta_e": round(item["delta_e"], 3)} for item in candidates[:5]],
+        "blocks": blocks,
+        "colour_check": nearest_standard_block(blocks[0]["lab"], database["references"]),
+        "nearest": [{**item, "gap": round(item["gap"], 3)} for item in candidates[:5]],
         "band_comparison": band_comparison,
     }
 
@@ -513,22 +969,18 @@ def classify(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"Result: {result['match_label']} | Delta E {result['delta_e']:.3f} | confidence: {result['confidence']}")
-        if result["boundary_candidate"]:
+        scale = result["scale"]
+        print(f"Result: group {result['grade']} | estimated {scale['estimated_value']:.2f} | confidence: {result['confidence']}")
+        print(f"Sample pair dE00 {result['sample_delta_e']:.3f} vs standard {result['standard_delta_e']:.3f} (gap {result['delta_gap']:.3f})")
+        if result["weak_boundary"]:
+            print("No clear boundary between the two blocks: either the sample really has no colour difference, or the photo is not laid out like the reference cards")
+        if result["out_of_range"]:
+            print(f"Sample difference falls {result['out_of_range']} the whole reference scale")
+        elif result["boundary_candidate"]:
             print(f"Near boundary with: {result['boundary_candidate']}")
-        print("Measured Lab: " + ", ".join(f"{number:.2f}" for number in result["measured_lab"]))
-        bands = result["band_comparison"]
-        difference = bands["sample_difference"]
-        standard = bands["matched_standard"]
-        print(
-            f"Band difference: Delta E {difference['delta_e']:.2f} "
-            f"({difference['lightness_direction']}, {difference['difference_level']})"
-        )
-        print(
-            f"Matched standard pair: {standard['label']} | standard Delta E "
-            f"{standard['difference']['delta_e']:.2f} | contrast change {standard['contrast_delta_e']:+.2f}"
-        )
-        print("Nearest: " + ", ".join(f"{item['match_label']} (Delta E {item['delta_e']:.2f})" for item in result["nearest"]))
+        for block in result["blocks"]:
+            print(f"  {block['position']:>5}: RGB {block['rgb']} {block['hex']} | Lab " + ", ".join(f"{number:.2f}" for number in block["lab"]))
+        print("Nearest: " + ", ".join(f"{item['label']} (gap {item['gap']:.2f})" for item in result["nearest"]))
     return 0
 
 
@@ -540,11 +992,21 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--database", default="color_database.json", help="Output database path")
     build.add_argument("--roi", type=parse_roi, default=DEFAULT_ROI, help="Central working area as x1,y1,x2,y2 fractions")
     build.set_defaults(func=build_database)
-    query = commands.add_parser("classify", help="Classify one new single-colour sample photo")
+    query = commands.add_parser("classify", help="Grade one new two-block sample photo by its own colour difference")
     query.add_argument("image", help="Sample image path")
     query.add_argument("--database", default="color_database.json", help="Database path")
     query.add_argument("--json", action="store_true", help="Print structured JSON result")
     query.set_defaults(func=classify)
+    bands = commands.add_parser("bands", help="Detect the colour bands of a multi-band sample and frame each one")
+    bands.add_argument("image", help="Sample image path")
+    bands.add_argument("--roi", type=parse_roi, default=DEFAULT_BAND_ROI, help="Working area as x1,y1,x2,y2 fractions")
+    bands.add_argument("--axis", choices=("auto", "x", "y"), default="auto", help="Band layout: x for side-by-side columns, y for stacked rows")
+    bands.add_argument("--min-delta", type=float, default=BAND_MERGE_DELTA_E, help="Merge neighbouring bands closer than this CIEDE2000 difference")
+    bands.add_argument("--sensitivity", type=float, default=BAND_EDGE_SENSITIVITY, help="How many times the local spread a step must exceed to count as a boundary; lower finds fainter boundaries")
+    bands.add_argument("--no-auto-crop", action="store_true", help="Keep the whole working area instead of trimming to the detected sample")
+    bands.add_argument("--no-preview", action="store_true", help="Skip writing bands_<name>.png")
+    bands.add_argument("--json", action="store_true", help="Print structured JSON result")
+    bands.set_defaults(func=detect_bands)
     return cli
 
 

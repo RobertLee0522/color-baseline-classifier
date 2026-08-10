@@ -20,6 +20,7 @@ from color_classifier import (
     build_database,
     grade_value,
     load_roi_config,
+    measure_pair,
     read_image,
     standard_block_rois,
     validate_block_rois,
@@ -67,6 +68,7 @@ class BaselineEditor(tk.Toplevel):
         self.drag_start = (0.0, 0.0)
         self.drag_start_roi = (0.0, 0.0, 0.0, 0.0)
         self.dirty = False
+        self.image_cache: tuple[str, object] | None = None
 
         self.create_layout()
         self.show_current()
@@ -128,7 +130,9 @@ class BaselineEditor(tk.Toplevel):
         ttk.Separator(panel).pack(fill="x", padx=20, pady=10)
         self.coordinate_label = tk.Label(panel, text="", justify="left", anchor="nw", font=("Consolas", 9), bg="white", fg="#465b68")
         self.coordinate_label.pack(fill="x", padx=20, pady=6)
-        tk.Label(panel, text="框內最後仍會排除最異常的 15% 像素，再取 Lab 中位數。", wraplength=220, justify="left", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681").pack(anchor="w", padx=20, pady=(4, 14))
+        self.pair_delta_label = tk.Label(panel, text="", justify="left", anchor="nw", wraplength=220, font=("Microsoft JhengHei UI", 10, "bold"), bg="white", fg="#146c94")
+        self.pair_delta_label.pack(fill="x", padx=20, pady=(2, 4))
+        tk.Label(panel, text="框內最後仍會排除最異常的 15% 像素，再取 Lab 中位數。這兩框的色差就是這一色段的判斷刻度。", wraplength=220, justify="left", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681").pack(anchor="w", padx=20, pady=(4, 14))
 
         ttk.Button(panel, text="恢復這張自動框選", style="Tool.TButton", command=self.reset_automatic).pack(fill="x", padx=20, pady=4)
         ttk.Button(panel, text="儲存框選設定", style="Tool.TButton", command=self.save_config).pack(fill="x", padx=20, pady=4)
@@ -138,10 +142,24 @@ class BaselineEditor(tk.Toplevel):
     def current_path(self) -> Path:
         return self.files[self.current_index]
 
+    def current_image(self):
+        if self.image_cache is None or self.image_cache[0] != self.current_path.name:
+            self.image_cache = (self.current_path.name, read_image(self.current_path))
+        return self.image_cache[1]
+
+    def update_pair_delta(self) -> None:
+        """Show the pair difference this framing produces; it is the grading scale."""
+        try:
+            _, pair_delta_e = measure_pair(self.current_image(), self.rois[self.current_path.name])
+        except ValueError as exc:
+            self.pair_delta_label.configure(text=f"無法量測：{exc}", fg="#b34a39")
+            return
+        self.pair_delta_label.configure(text=f"上下色差：ΔE00 {pair_delta_e:.2f}", fg="#146c94")
+
     def show_current(self) -> None:
         if not self.files or not hasattr(self, "canvas"):
             return
-        image = cv2.cvtColor(read_image(self.current_path), cv2.COLOR_BGR2RGB)
+        image = cv2.cvtColor(self.current_image(), cv2.COLOR_BGR2RGB)
         pil_image = Image.fromarray(image)
         canvas_width = max(200, self.canvas.winfo_width())
         canvas_height = max(200, self.canvas.winfo_height())
@@ -157,6 +175,7 @@ class BaselineEditor(tk.Toplevel):
         self.draw_rois()
         self.file_var.set(self.current_path.name)
         self.update_coordinate_label()
+        self.update_pair_delta()
 
     def roi_to_canvas(self, roi: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
         origin_x, origin_y = self.image_origin
@@ -228,9 +247,12 @@ class BaselineEditor(tk.Toplevel):
         self.update_coordinate_label()
 
     def on_release(self, _event: tk.Event) -> None:
+        dragged = self.drag_position is not None
         self.drag_position = None
         self.drag_mode = None
         self.drag_corner = None
+        if dragged:
+            self.update_pair_delta()
 
     def update_coordinate_label(self) -> None:
         rois = self.rois[self.current_path.name]
@@ -253,12 +275,12 @@ class BaselineEditor(tk.Toplevel):
         self.show_current()
 
     def reset_automatic(self) -> None:
-        image = read_image(self.current_path)
-        _, _, rois = standard_block_rois(image, DEFAULT_ROI)
+        _, _, rois = standard_block_rois(self.current_image(), DEFAULT_ROI)
         self.rois[self.current_path.name] = rois
         self.dirty = True
         self.draw_rois()
         self.update_coordinate_label()
+        self.update_pair_delta()
 
     def save_config(self, show_message: bool = True) -> bool:
         try:
