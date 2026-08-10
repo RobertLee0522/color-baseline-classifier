@@ -134,6 +134,24 @@ def validate_block_rois(rois: dict[str, list[float] | tuple[float, ...]]) -> dic
     return validated
 
 
+def validate_sample_band_rois(
+    rois: dict[str, list[float] | tuple[float, ...]],
+) -> dict[str, tuple[float, float, float, float]]:
+    """Validate two freely positioned, non-overlapping sample measurement regions."""
+    validated = {}
+    for position in ("upper", "lower"):
+        values = tuple(float(value) for value in rois.get(position, []))
+        if len(values) != 4 or not (0 <= values[0] < values[2] <= 1 and 0 <= values[1] < values[3] <= 1):
+            raise ValueError(f"測試品 {position} 量測框超出圖片範圍")
+        validated[position] = values
+    upper, lower = validated["upper"], validated["lower"]
+    overlap_width = min(upper[2], lower[2]) - max(upper[0], lower[0])
+    overlap_height = min(upper[3], lower[3]) - max(upper[1], lower[1])
+    if overlap_width > 0 and overlap_height > 0:
+        raise ValueError("測試品的 A 區與 B 區量測框不可重疊")
+    return validated
+
+
 def load_roi_config(source: Path) -> dict[str, dict[str, tuple[float, float, float, float]]]:
     path = source / ROI_CONFIG_FILENAME
     if not path.exists():
@@ -155,6 +173,134 @@ def measurement_dict(image: np.ndarray, roi: tuple[float, float, float, float], 
         "rgb": rgb,
         "hex": rgb_to_hex(rgb),
         "sampled_pixels": pixels,
+    }
+
+
+def colour_difference(upper: dict, lower: dict) -> dict:
+    """Return the signed upper-minus-lower difference and total CIE76 colour difference."""
+    upper_lab = np.asarray(upper["lab"], dtype=float)
+    lower_lab = np.asarray(lower["lab"], dtype=float)
+    upper_rgb = np.asarray(upper["rgb"], dtype=int)
+    lower_rgb = np.asarray(lower["rgb"], dtype=int)
+    delta_lab = upper_lab - lower_lab
+    delta_rgb = upper_rgb - lower_rgb
+    delta_e = float(np.linalg.norm(delta_lab))
+    delta_l = float(delta_lab[0])
+    if abs(delta_l) < 0.5:
+        lightness_direction = "A、B 明暗接近"
+    elif delta_l > 0:
+        lightness_direction = "A 區較淺"
+    else:
+        lightness_direction = "A 區較深"
+    if delta_e < 1.0:
+        difference_level = "極小"
+    elif delta_e < 2.0:
+        difference_level = "輕微"
+    elif delta_e < 3.5:
+        difference_level = "可辨識"
+    elif delta_e < 5.0:
+        difference_level = "明顯"
+    else:
+        difference_level = "很大"
+    return {
+        "delta_lab": [round(float(value), 4) for value in delta_lab],
+        "delta_rgb": [int(value) for value in delta_rgb],
+        "delta_e": round(delta_e, 4),
+        "lightness_direction": lightness_direction,
+        "difference_level": difference_level,
+    }
+
+
+def sample_band_comparison(
+    image: np.ndarray,
+    sample_roi: tuple[float, float, float, float],
+    references: list[dict],
+    configured_rois: dict[str, list[float] | tuple[float, ...]] | None = None,
+) -> dict:
+    """Measure two sample regions and compare their relationship with each standard pair."""
+    if configured_rois:
+        rois = validate_sample_band_rois(configured_rois)
+        split_y = (rois["upper"][3] + rois["lower"][1]) / 2.0
+        split_score = 0.0
+        roi_source = "manual"
+    else:
+        split_y, split_score, rois = standard_block_rois(image, sample_roi)
+        roi_source = "automatic"
+    blocks = [measurement_dict(image, rois[position], position) for position in ("upper", "lower")]
+    sample_difference = colour_difference(blocks[0], blocks[1])
+    sample_delta_vector = np.asarray(sample_difference["delta_lab"], dtype=float)
+
+    pair_candidates = []
+    for reference in references:
+        standard_blocks = {block["position"]: block for block in reference["blocks"]}
+        upper_distance = float(np.linalg.norm(
+            np.asarray(blocks[0]["lab"], dtype=float) - np.asarray(standard_blocks["upper"]["lab"], dtype=float)
+        ))
+        lower_distance = float(np.linalg.norm(
+            np.asarray(blocks[1]["lab"], dtype=float) - np.asarray(standard_blocks["lower"]["lab"], dtype=float)
+        ))
+        standard_difference = colour_difference(standard_blocks["upper"], standard_blocks["lower"])
+        relationship_delta_e = float(np.linalg.norm(
+            sample_delta_vector - np.asarray(standard_difference["delta_lab"], dtype=float)
+        ))
+        pair_candidates.append({
+            "label": reference["label"],
+            "pair_delta_e": (upper_distance + lower_distance) / 2.0,
+            "upper_delta_e": upper_distance,
+            "lower_delta_e": lower_distance,
+            "relationship_delta_e": relationship_delta_e,
+            "standard_difference": standard_difference,
+        })
+    pair_candidates.sort(key=lambda item: (item["pair_delta_e"], item["relationship_delta_e"]))
+    standard_comparisons = []
+    for candidate in pair_candidates:
+        contrast_delta = sample_difference["delta_e"] - candidate["standard_difference"]["delta_e"]
+        standard_comparisons.append({
+            "label": candidate["label"],
+            "pair_delta_e": round(float(candidate["pair_delta_e"]), 4),
+            "upper_delta_e": round(float(candidate["upper_delta_e"]), 4),
+            "lower_delta_e": round(float(candidate["lower_delta_e"]), 4),
+            "relationship_delta_e": round(float(candidate["relationship_delta_e"]), 4),
+            "difference": candidate["standard_difference"],
+            "contrast_delta_e": round(float(contrast_delta), 4),
+        })
+    best_pair = standard_comparisons[0]
+    standards_by_difference = sorted(
+        ({"label": item["label"], "delta_e": item["difference"]["delta_e"]} for item in standard_comparisons),
+        key=lambda item: item["delta_e"],
+    )
+    sample_delta_e = sample_difference["delta_e"]
+    lower_standard = None
+    upper_standard = None
+    for item in standards_by_difference:
+        if item["delta_e"] <= sample_delta_e:
+            lower_standard = item
+        if item["delta_e"] >= sample_delta_e and upper_standard is None:
+            upper_standard = item
+    if lower_standard is None:
+        upper_standard = standards_by_difference[0]
+        position_text = f"低於群組 {upper_standard['label']}"
+    elif upper_standard is None:
+        lower_standard = standards_by_difference[-1]
+        position_text = f"高於群組 {lower_standard['label']}"
+    elif lower_standard["label"] == upper_standard["label"]:
+        position_text = f"接近群組 {lower_standard['label']}"
+    else:
+        position_text = f"介於群組 {lower_standard['label']} ～ {upper_standard['label']}"
+    return {
+        "split_y": round(float(split_y), 6),
+        "split_delta_e": round(float(split_score), 4),
+        "roi_source": roi_source,
+        "blocks": blocks,
+        "sample_difference": sample_difference,
+        "matched_standard": best_pair,
+        "standard_comparisons": standard_comparisons,
+        "difference_scale": {
+            "standards": standards_by_difference,
+            "lower_standard": lower_standard,
+            "upper_standard": upper_standard,
+            "position_text": position_text,
+        },
     }
 
 
@@ -273,7 +419,11 @@ def build_database(args: argparse.Namespace) -> int:
     return 0
 
 
-def classify_image(image_path: Path, database_path: Path) -> dict:
+def classify_image(
+    image_path: Path,
+    database_path: Path,
+    sample_band_rois: dict[str, list[float] | tuple[float, ...]] | None = None,
+) -> dict:
     """Compare one central sample colour with every standard upper/lower block."""
     database = json.loads(database_path.read_text(encoding="utf-8"))
     if database.get("schema_version") != 2:
@@ -282,6 +432,7 @@ def classify_image(image_path: Path, database_path: Path) -> dict:
     image = read_image(image_path)
     lab, mad, pixels = lab_measurement(image, roi)
     sample_rgb = lab_to_rgb(lab)
+    band_comparison = sample_band_comparison(image, roi, database["references"], sample_band_rois)
     candidates = []
     for reference in database["references"]:
         for block in reference["blocks"]:
@@ -353,6 +504,7 @@ def classify_image(image_path: Path, database_path: Path) -> dict:
         "lab_mad": [round(float(value), 4) for value in mad],
         "sampled_pixels": pixels,
         "nearest": [{**item, "delta_e": round(item["delta_e"], 3)} for item in candidates[:5]],
+        "band_comparison": band_comparison,
     }
 
 
@@ -365,6 +517,17 @@ def classify(args: argparse.Namespace) -> int:
         if result["boundary_candidate"]:
             print(f"Near boundary with: {result['boundary_candidate']}")
         print("Measured Lab: " + ", ".join(f"{number:.2f}" for number in result["measured_lab"]))
+        bands = result["band_comparison"]
+        difference = bands["sample_difference"]
+        standard = bands["matched_standard"]
+        print(
+            f"Band difference: Delta E {difference['delta_e']:.2f} "
+            f"({difference['lightness_direction']}, {difference['difference_level']})"
+        )
+        print(
+            f"Matched standard pair: {standard['label']} | standard Delta E "
+            f"{standard['difference']['delta_e']:.2f} | contrast change {standard['contrast_delta_e']:+.2f}"
+        )
         print("Nearest: " + ", ".join(f"{item['match_label']} (Delta E {item['delta_e']:.2f})" for item in result["nearest"]))
     return 0
 

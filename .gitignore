@@ -21,3 +21,10 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# PowerPoint files
+*.ppt
+*.pptx
+*.pptm
+*.ppsx
+

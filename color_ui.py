@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 from baseline_editor import BaselineEditor
+from sample_roi_editor import SampleRoiEditor
 
 from color_classifier import (
     DEFAULT_ROI,
@@ -68,10 +69,14 @@ class ColourGradeApp(tk.Tk):
         self.preview_image: ImageTk.PhotoImage | None = None
         self.standard_preview_image: ImageTk.PhotoImage | None = None
         self.current_scale: dict | None = None
+        self.current_difference: dict | None = None
         self.current_result: dict | None = None
+        self.current_image_path: Path | None = None
+        self.sample_band_rois: dict[str, tuple[float, float, float, float]] | None = None
         self.selected_standard: tuple[str, str] | None = None
         self.scale_hitboxes: list[tuple[float, float, float, float, str, str]] = []
         self.baseline_editor: BaselineEditor | None = None
+        self.sample_roi_editor: SampleRoiEditor | None = None
         self.database = self.ensure_database()
         self.create_layout()
         if initial_image and initial_image.exists():
@@ -114,6 +119,9 @@ class ColourGradeApp(tk.Tk):
         button_row = tk.Frame(controls, bg="white")
         button_row.pack(anchor="center", pady=10)
         ttk.Button(button_row, text="選擇樣品照片", style="Primary.TButton", command=self.choose_image).pack(side="left", padx=8)
+        self.sample_roi_button = ttk.Button(button_row, text="調整測試品區塊", style="Secondary.TButton", command=self.open_sample_roi_editor)
+        self.sample_roi_button.pack(side="left", padx=8)
+        self.sample_roi_button.state(["disabled"])
         ttk.Button(button_row, text="調整標準品量測框", style="Secondary.TButton", command=self.open_baseline_editor).pack(side="left", padx=8)
         ttk.Button(button_row, text="重新建立標準資料庫", style="Secondary.TButton", command=self.rebuild_database).pack(side="left", padx=8)
 
@@ -129,7 +137,7 @@ class ColourGradeApp(tk.Tk):
         tk.Label(left, text="待測樣品", font=("Microsoft JhengHei UI", 14, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=20, pady=(16, 0))
         self.preview_label = tk.Label(left, text="尚未選擇照片\n\n請按下方按鈕開始判斷", justify="center", font=("Microsoft JhengHei UI", 16), fg="#60717d", bg="white")
         self.preview_label.pack(fill="both", expand=True, padx=16, pady=12)
-        tk.Label(left, text="綠框：新樣品實際量測區域", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 12))
+        tk.Label(left, text="綠框：A 區　橘框：B 區（A 減 B）", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 12))
 
         result_panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
         result_panel.grid(row=0, column=1, sticky="nsew", padx=(0, 12))
@@ -153,8 +161,26 @@ class ColourGradeApp(tk.Tk):
         self.range_label = tk.Label(result_panel, text="色段位置將顯示在此", font=("Microsoft JhengHei UI", 10, "bold"), bg="white", fg="#60717d")
         self.range_label.pack(anchor="w", padx=22, pady=(0, 9))
         ttk.Separator(result_panel).pack(fill="x", padx=20)
+
+        difference_panel = tk.Frame(result_panel, bg="#f7fafb", highlightbackground="#d8e0e5", highlightthickness=1)
+        difference_panel.pack(fill="x", padx=18, pady=(10, 2))
+        difference_header = tk.Frame(difference_panel, bg="#f7fafb")
+        difference_header.pack(fill="x", padx=10, pady=(7, 0))
+        tk.Label(difference_header, text="樣品 A／B 區差值", font=("Microsoft JhengHei UI", 10, "bold"), bg="#f7fafb", fg="#50636f").pack(side="left")
+        self.band_delta_label = tk.Label(difference_header, text="ΔE —", font=("Consolas", 15, "bold"), bg="#f7fafb", fg="#146c94")
+        self.band_delta_label.pack(side="right")
+        self.band_direction_label = tk.Label(difference_panel, text="選擇樣品後顯示", font=("Microsoft JhengHei UI", 9, "bold"), bg="#f7fafb", fg="#60717d")
+        self.band_direction_label.pack(anchor="w", padx=10)
+        self.difference_canvas = tk.Canvas(difference_panel, height=58, bg="#f7fafb", highlightthickness=0)
+        self.difference_canvas.pack(fill="x", padx=8)
+        self.difference_canvas.bind("<Configure>", lambda _event: self.draw_difference_scale(self.current_difference))
+        self.band_values_label = tk.Label(difference_panel, text="", font=("Consolas", 9), bg="#f7fafb", fg="#3f515d", justify="left")
+        self.band_values_label.pack(anchor="w", padx=10)
+        self.band_standard_label = tk.Label(difference_panel, text="", font=("Microsoft JhengHei UI", 9), bg="#f7fafb", fg="#3f515d", justify="left", wraplength=260)
+        self.band_standard_label.pack(anchor="w", padx=10, pady=(1, 7))
+
         self.detail_label = tk.Label(result_panel, text="", font=("Microsoft JhengHei UI", 10), bg="white", fg="#3f515d", justify="left", anchor="nw", wraplength=275)
-        self.detail_label.pack(fill="both", expand=True, padx=22, pady=12)
+        self.detail_label.pack(fill="both", expand=True, padx=22, pady=(7, 10))
 
         standard_panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
         standard_panel.grid(row=0, column=2, sticky="nsew")
@@ -176,7 +202,37 @@ class ColourGradeApp(tk.Tk):
             filetypes=[("圖片", "*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff"), ("所有檔案", "*.*")],
         )
         if path:
+            self.current_image_path = None
+            self.sample_band_rois = None
             self.analyse(Path(path))
+
+    def open_sample_roi_editor(self) -> None:
+        if self.current_image_path is None or self.current_result is None:
+            messagebox.showinfo("尚未選擇測試品", "請先選擇一張測試品照片。")
+            return
+        if self.sample_roi_editor is not None and self.sample_roi_editor.winfo_exists():
+            self.sample_roi_editor.lift()
+            self.sample_roi_editor.focus_force()
+            return
+        if self.sample_band_rois:
+            initial_rois = self.sample_band_rois
+        else:
+            initial_rois = {
+                block["position"]: tuple(block["roi"])
+                for block in self.current_result["band_comparison"]["blocks"]
+            }
+        self.sample_roi_editor = SampleRoiEditor(
+            self,
+            self.current_image_path,
+            initial_rois,
+            self.apply_sample_rois,
+        )
+
+    def apply_sample_rois(self, rois: dict[str, tuple[float, float, float, float]]) -> None:
+        if self.current_image_path is None:
+            return
+        self.sample_band_rois = rois
+        self.analyse(self.current_image_path)
 
     def rebuild_database(self) -> None:
         if not REFERENCE_DIR.exists():
@@ -207,22 +263,34 @@ class ColourGradeApp(tk.Tk):
             messagebox.showerror("沒有資料庫", "找不到可用的標準資料庫，請確認 goldenbaseline 資料夾。")
             return
         try:
-            result = classify_image(path, DATABASE_PATH)
+            result = classify_image(path, DATABASE_PATH, self.sample_band_rois)
             self.database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
-            self.show_preview(path)
+            self.current_image_path = path
+            self.sample_roi_button.state(["!disabled"])
+            self.show_preview(path, result)
             self.show_result(result)
         except Exception as exc:
             messagebox.showerror("無法分析照片", f"{path.name}\n\n{exc}")
 
-    def show_preview(self, path: Path) -> None:
+    def show_preview(self, path: Path, result: dict | None = None) -> None:
         image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError("無法讀取此圖片")
         preview = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
         width, height = preview.size
-        x1, y1, x2, y2 = self.database["roi"]
         draw = ImageDraw.Draw(preview)
-        draw.rectangle((round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)), outline="#20b86a", width=max(3, min(width, height) // 180))
+        if result and result.get("band_comparison"):
+            colours = {"upper": "#20b86a", "lower": "#e58b27"}
+            for block in result["band_comparison"]["blocks"]:
+                x1, y1, x2, y2 = block["roi"]
+                draw.rectangle(
+                    (round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)),
+                    outline=colours[block["position"]],
+                    width=max(4, min(width, height) // 160),
+                )
+        else:
+            x1, y1, x2, y2 = self.database["roi"]
+            draw.rectangle((round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)), outline="#20b86a", width=max(3, min(width, height) // 180))
         preview.thumbnail((610, 545), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
@@ -246,6 +314,7 @@ class ColourGradeApp(tk.Tk):
         self.selected_standard = (result["grade"], result["block_position"])
         self.draw_grade_scale(result["scale"])
         self.show_standard_selection(result["grade"], result["block_position"], matched=True)
+        self.show_band_difference(result["band_comparison"], result["grade"])
         details = [
             f"樣品 RGB：{', '.join(map(str, result['sample_rgb']))}",
             f"樣品 HEX：{result['sample_hex']}",
@@ -253,9 +322,71 @@ class ColourGradeApp(tk.Tk):
         ]
         if result["boundary_candidate"]:
             details.append(f"另一個接近結果：{result['boundary_candidate']}")
-        details.append("\n最接近的三個標準色塊：")
-        details.extend(f"{item['match_label']}　ΔE {item['delta_e']:.2f}" for item in result["nearest"][:3])
         self.detail_label.configure(text="\n".join(details))
+
+    def show_band_difference(self, comparison: dict, reference_label: str | None = None) -> None:
+        difference = comparison["sample_difference"]
+        standards = comparison["standard_comparisons"]
+        standard = next(
+            (item for item in standards if item["label"] == reference_label),
+            comparison["matched_standard"],
+        )
+        upper, lower = comparison["blocks"]
+        delta_lab = difference["delta_lab"]
+        delta_rgb = difference["delta_rgb"]
+        self.current_difference = comparison
+        self.band_delta_label.configure(text=f"ΔE {difference['delta_e']:.2f}")
+        self.band_direction_label.configure(
+            text=f"{difference['lightness_direction']}・{difference['difference_level']}",
+            fg="#b34a39" if difference["delta_e"] >= 3.5 else "#a66c00" if difference["delta_e"] >= 2.0 else "#16834e",
+        )
+        self.band_values_label.configure(text=(
+            f"A RGB {', '.join(map(str, upper['rgb']))}  B RGB {', '.join(map(str, lower['rgb']))}\n"
+            f"ΔRGB {delta_rgb[0]:+d}, {delta_rgb[1]:+d}, {delta_rgb[2]:+d}   "
+            f"ΔLab {delta_lab[0]:+.2f}, {delta_lab[1]:+.2f}, {delta_lab[2]:+.2f}"
+        ))
+        contrast = standard["contrast_delta_e"]
+        position_text = comparison["difference_scale"]["position_text"]
+        source_text = "手動框選" if comparison.get("roi_source") == "manual" else "自動框選"
+        self.band_standard_label.configure(text=(
+            f"比較標準：群組 {standard['label']}　標準 ΔE {standard['difference']['delta_e']:.2f}\n"
+            f"樣品對比差 {contrast:+.2f}　關係偏差 {standard['relationship_delta_e']:.2f}\n"
+            f"差值位置：{position_text}　({source_text})"
+        ))
+        self.draw_difference_scale(comparison)
+
+    def draw_difference_scale(self, comparison: dict | None) -> None:
+        self.difference_canvas.delete("all")
+        width = max(240, self.difference_canvas.winfo_width())
+        left, right, y = 10, width - 10, 23
+        if not comparison:
+            self.difference_canvas.create_line(left, y, right, y, fill="#aebbc3", width=3)
+            return
+        difference = comparison["sample_difference"]
+        scale = comparison["difference_scale"]
+        standards = scale["standards"]
+        max_value = max(3.0, float(difference["delta_e"]), *(float(item["delta_e"]) for item in standards)) * 1.12
+        value_to_x = lambda value: left + float(value) / max_value * (right - left)
+        self.difference_canvas.create_line(left, y, right, y, fill="#aebbc3", width=3)
+        for item in standards:
+            x = value_to_x(item["delta_e"])
+            self.difference_canvas.create_line(x, y - 6, x, y + 7, fill="#42a5c8", width=2)
+        neighbours = []
+        for key in ("lower_standard", "upper_standard"):
+            item = scale.get(key)
+            if item and item["label"] not in {entry["label"] for entry in neighbours}:
+                neighbours.append(item)
+        for index, item in enumerate(neighbours):
+            x = value_to_x(item["delta_e"])
+            anchor = "e" if x > width * 0.72 else "w" if x < width * 0.28 else "center"
+            self.difference_canvas.create_text(
+                x, y + 17 + index * 11,
+                text=f"{item['label']} ({item['delta_e']:.2f})",
+                fill="#275f78", font=("Microsoft JhengHei UI", 7), anchor=anchor,
+            )
+        marker_x = value_to_x(difference["delta_e"])
+        self.difference_canvas.create_polygon(marker_x, y - 8, marker_x - 6, y - 17, marker_x + 6, y - 17, fill="#d65a3a", outline="")
+        self.difference_canvas.create_text(marker_x, 3, text=f"樣品 {difference['delta_e']:.2f}", fill="#b4432b", font=("Consolas", 8, "bold"))
 
     def show_standard_selection(self, label: str, position: str, matched: bool = False) -> None:
         record = next(
@@ -367,6 +498,8 @@ class ColourGradeApp(tk.Tk):
                 )
                 self.draw_grade_scale(self.current_scale)
                 self.show_standard_selection(label, position, matched=matched)
+                if self.current_result:
+                    self.show_band_difference(self.current_result["band_comparison"], label)
                 return
 
 

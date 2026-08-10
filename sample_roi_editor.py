@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Integrated two-region selector for one test-sample image."""
+
+from __future__ import annotations
+
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+import cv2
+from PIL import Image, ImageTk
+
+from color_classifier import DEFAULT_ROI, read_image, standard_block_rois, validate_sample_band_rois
+
+
+MIN_ROI_SIZE = 0.025
+
+
+class SampleRoiEditor(tk.Toplevel):
+    def __init__(self, master: tk.Misc, image_path: Path, initial_rois: dict, on_apply) -> None:
+        super().__init__(master)
+        self.image_path = image_path
+        self.on_apply = on_apply
+        self.rois = validate_sample_band_rois(initial_rois)
+        self.image_origin = (0.0, 0.0)
+        self.image_display_size = (1, 1)
+        self.photo: ImageTk.PhotoImage | None = None
+        self.drag_position: str | None = None
+        self.drag_mode: str | None = None
+        self.drag_corner: str | None = None
+        self.drag_start = (0.0, 0.0)
+        self.drag_start_roi = (0.0, 0.0, 0.0, 0.0)
+
+        self.title("測試品量測區塊設定")
+        self.geometry("1080x720")
+        self.minsize(900, 620)
+        self.configure(bg="#f4f6f8")
+        self.transient(master)
+        self.create_layout()
+        self.after_idle(self.show_image)
+
+    def create_layout(self) -> None:
+        style = ttk.Style(self)
+        style.configure("Sample.Primary.TButton", font=("Microsoft JhengHei UI", 11, "bold"), padding=(16, 10))
+
+        header = tk.Frame(self, bg="#123b55", height=76)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        tk.Label(header, text="選擇測試品的兩個比較區塊", font=("Microsoft JhengHei UI", 20, "bold"), bg="#123b55", fg="white").pack(anchor="w", padx=26, pady=(10, 0))
+        tk.Label(header, text="拖曳框內可移動，拖曳四角可調整大小。計算方式固定為 A 區減 B 區。", font=("Microsoft JhengHei UI", 10), bg="#123b55", fg="#d9eaf2").pack(anchor="w", padx=28)
+
+        body = tk.Frame(self, bg="#f4f6f8")
+        body.pack(fill="both", expand=True, padx=18, pady=18)
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, minsize=235)
+        body.rowconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(body, bg="#20282d", highlightthickness=0, cursor="crosshair")
+        self.canvas.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        self.canvas.bind("<Configure>", lambda _event: self.show_image())
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+
+        panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
+        panel.grid(row=0, column=1, sticky="nsew")
+        tk.Label(panel, text=self.image_path.name, font=("Microsoft JhengHei UI", 12, "bold"), bg="white", fg="#253946", wraplength=195).pack(anchor="w", padx=18, pady=(22, 10))
+        tk.Label(panel, text="A 區（綠色）", font=("Microsoft JhengHei UI", 11, "bold"), bg="white", fg="#16834e").pack(anchor="w", padx=18)
+        tk.Label(panel, text="B 區（橘色）", font=("Microsoft JhengHei UI", 11, "bold"), bg="white", fg="#b66b12").pack(anchor="w", padx=18, pady=(2, 10))
+        self.coordinate_label = tk.Label(panel, text="", font=("Consolas", 9), bg="white", fg="#465b68", justify="left")
+        self.coordinate_label.pack(anchor="w", padx=18)
+        tk.Label(panel, text="兩個框可以上下、左右或放在任意兩個不重疊的色帶上。", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681", justify="left", wraplength=195).pack(anchor="w", padx=18, pady=(14, 10))
+        ttk.Button(panel, text="恢復自動框選", command=self.reset_automatic).pack(fill="x", padx=18, pady=5)
+        ttk.Button(panel, text="套用並重新分析", style="Sample.Primary.TButton", command=self.apply).pack(side="bottom", fill="x", padx=18, pady=20)
+
+    def show_image(self) -> None:
+        if not hasattr(self, "canvas") or self.canvas.winfo_width() <= 1:
+            return
+        rgb = cv2.cvtColor(read_image(self.image_path), cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(rgb)
+        canvas_width = max(200, self.canvas.winfo_width())
+        canvas_height = max(200, self.canvas.winfo_height())
+        image.thumbnail((canvas_width - 28, canvas_height - 28), Image.Resampling.LANCZOS)
+        display_width, display_height = image.size
+        origin_x = (canvas_width - display_width) / 2
+        origin_y = (canvas_height - display_height) / 2
+        self.image_origin = (origin_x, origin_y)
+        self.image_display_size = (display_width, display_height)
+        self.photo = ImageTk.PhotoImage(image)
+        self.canvas.delete("all")
+        self.canvas.create_image(origin_x, origin_y, image=self.photo, anchor="nw")
+        self.draw_rois()
+        self.update_coordinates()
+
+    def roi_to_canvas(self, roi: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        origin_x, origin_y = self.image_origin
+        width, height = self.image_display_size
+        return (
+            origin_x + roi[0] * width,
+            origin_y + roi[1] * height,
+            origin_x + roi[2] * width,
+            origin_y + roi[3] * height,
+        )
+
+    def draw_rois(self) -> None:
+        self.canvas.delete("roi")
+        colours = {"upper": "#20c45a", "lower": "#f0a31a"}
+        names = {"upper": "A", "lower": "B"}
+        for position in ("upper", "lower"):
+            x1, y1, x2, y2 = self.roi_to_canvas(self.rois[position])
+            colour = colours[position]
+            self.canvas.create_rectangle(x1, y1, x2, y2, outline=colour, width=4, tags="roi")
+            self.canvas.create_text(x1 + 8, y1 + 8, text=names[position], fill=colour, anchor="nw", font=("Microsoft JhengHei UI", 14, "bold"), tags="roi")
+            for x, y in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+                self.canvas.create_rectangle(x - 6, y - 6, x + 6, y + 6, fill=colour, outline="white", tags="roi")
+
+    def hit_test(self, x: float, y: float) -> tuple[str | None, str | None, str | None]:
+        for position in ("lower", "upper"):
+            x1, y1, x2, y2 = self.roi_to_canvas(self.rois[position])
+            for name, (cx, cy) in {"nw": (x1, y1), "ne": (x2, y1), "sw": (x1, y2), "se": (x2, y2)}.items():
+                if abs(x - cx) <= 11 and abs(y - cy) <= 11:
+                    return position, "resize", name
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return position, "move", None
+        return None, None, None
+
+    def on_press(self, event: tk.Event) -> None:
+        self.drag_position, self.drag_mode, self.drag_corner = self.hit_test(event.x, event.y)
+        self.drag_start = (event.x, event.y)
+        if self.drag_position:
+            self.drag_start_roi = self.rois[self.drag_position]
+
+    def on_drag(self, event: tk.Event) -> None:
+        if not self.drag_position or not self.drag_mode:
+            return
+        width, height = self.image_display_size
+        dx = (event.x - self.drag_start[0]) / width
+        dy = (event.y - self.drag_start[1]) / height
+        x1, y1, x2, y2 = self.drag_start_roi
+        if self.drag_mode == "move":
+            box_width, box_height = x2 - x1, y2 - y1
+            x1 = min(max(0.0, x1 + dx), 1.0 - box_width)
+            y1 = min(max(0.0, y1 + dy), 1.0 - box_height)
+            updated = (x1, y1, x1 + box_width, y1 + box_height)
+        else:
+            corner = self.drag_corner or ""
+            if "w" in corner:
+                x1 = min(max(0.0, x1 + dx), x2 - MIN_ROI_SIZE)
+            if "e" in corner:
+                x2 = max(min(1.0, x2 + dx), x1 + MIN_ROI_SIZE)
+            if "n" in corner:
+                y1 = min(max(0.0, y1 + dy), y2 - MIN_ROI_SIZE)
+            if "s" in corner:
+                y2 = max(min(1.0, y2 + dy), y1 + MIN_ROI_SIZE)
+            updated = (x1, y1, x2, y2)
+        self.rois[self.drag_position] = updated
+        self.draw_rois()
+        self.update_coordinates()
+
+    def on_release(self, _event: tk.Event) -> None:
+        self.drag_position = None
+        self.drag_mode = None
+        self.drag_corner = None
+
+    def update_coordinates(self) -> None:
+        a = self.rois["upper"]
+        b = self.rois["lower"]
+        self.coordinate_label.configure(text=(
+            f"A: {a[0]:.3f}, {a[1]:.3f}\n   {a[2]:.3f}, {a[3]:.3f}\n\n"
+            f"B: {b[0]:.3f}, {b[1]:.3f}\n   {b[2]:.3f}, {b[3]:.3f}"
+        ))
+
+    def reset_automatic(self) -> None:
+        _split_y, _score, rois = standard_block_rois(read_image(self.image_path), DEFAULT_ROI)
+        self.rois = rois
+        self.draw_rois()
+        self.update_coordinates()
+
+    def apply(self) -> None:
+        try:
+            rois = validate_sample_band_rois(self.rois)
+        except ValueError as exc:
+            messagebox.showerror("框選範圍錯誤", str(exc), parent=self)
+            return
+        self.on_apply(rois)
+        self.destroy()
