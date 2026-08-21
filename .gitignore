@@ -10,6 +10,21 @@ sample_detection_results/
 *.tif
 *.tiff
 
+# Production reference samples required to rebuild the colour baseline
+!goldenbaseline/
+goldenbaseline/*
+!goldenbaseline/1.png
+!goldenbaseline/1-2.png
+!goldenbaseline/2.png
+!goldenbaseline/2-3.png
+!goldenbaseline/3.png
+!goldenbaseline/3-4.png
+!goldenbaseline/4.png
+!goldenbaseline/4-5.png
+!goldenbaseline/5.png
+!goldenbaseline/roi_config.json
+!goldenbaseline/measurement_setup.txt
+
 # Generated database; recreate it from local reference photos
 color_database.json
 
@@ -27,4 +42,3 @@ venv/
 *.pptx
 *.pptm
 *.ppsx
-
