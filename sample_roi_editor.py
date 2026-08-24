@@ -14,6 +14,10 @@ from color_classifier import DEFAULT_ROI, read_image, standard_block_rois, valid
 
 
 MIN_ROI_SIZE = 0.025
+STANDARD_ROI_SIZE = 0.12
+STANDARD_ROI_MARGIN = 0.02
+COLOURS = {"upper": "#20c45a", "lower": "#f0a31a", "standard": "#3f7bf0"}
+NAMES = {"upper": "A", "lower": "B", "standard": "S"}
 
 
 class SampleRoiEditor(tk.Toplevel):
@@ -47,7 +51,7 @@ class SampleRoiEditor(tk.Toplevel):
         header.pack(fill="x")
         header.pack_propagate(False)
         tk.Label(header, text="選擇測試品的兩個比較區塊", font=("Microsoft JhengHei UI", 20, "bold"), bg="#123b55", fg="white").pack(anchor="w", padx=26, pady=(10, 0))
-        tk.Label(header, text="拖曳框內可移動，拖曳四角可調整大小。計算方式固定為 A 區減 B 區。", font=("Microsoft JhengHei UI", 10), bg="#123b55", fg="#d9eaf2").pack(anchor="w", padx=28)
+        tk.Label(header, text="拖曳框內可移動，拖曳四角可調整大小。計算方式固定為 A 區減 B 區；可另外加入標準 S 框，個別檢查 A、B 是否偏離標準。", font=("Microsoft JhengHei UI", 10), bg="#123b55", fg="#d9eaf2").pack(anchor="w", padx=28)
 
         body = tk.Frame(self, bg="#f4f6f8")
         body.pack(fill="both", expand=True, padx=18, pady=18)
@@ -70,8 +74,12 @@ class SampleRoiEditor(tk.Toplevel):
         self.coordinate_label = tk.Label(panel, text="", font=("Consolas", 9), bg="white", fg="#465b68", justify="left")
         self.coordinate_label.pack(anchor="w", padx=18)
         tk.Label(panel, text="兩個框可以上下、左右或放在任意兩個不重疊的色帶上。", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681", justify="left", wraplength=195).pack(anchor="w", padx=18, pady=(14, 10))
+        self.standard_toggle_button = ttk.Button(panel, text="加入標準 S 框", command=self.toggle_standard_roi)
+        self.standard_toggle_button.pack(fill="x", padx=18, pady=(0, 5))
+        tk.Label(panel, text="S 框（藍色，選用）：照片中實際拍到的標準色塊，用來個別檢查 A、B 是否偏離標準。", font=("Microsoft JhengHei UI", 9), bg="white", fg="#657681", justify="left", wraplength=195).pack(anchor="w", padx=18, pady=(0, 10))
         ttk.Button(panel, text="恢復自動框選", command=self.reset_automatic).pack(fill="x", padx=18, pady=5)
         ttk.Button(panel, text="套用並重新分析", style="Sample.Primary.TButton", command=self.apply).pack(side="bottom", fill="x", padx=18, pady=20)
+        self.refresh_standard_button()
 
     def show_image(self) -> None:
         if not hasattr(self, "canvas") or self.canvas.winfo_width() <= 1:
@@ -104,18 +112,18 @@ class SampleRoiEditor(tk.Toplevel):
 
     def draw_rois(self) -> None:
         self.canvas.delete("roi")
-        colours = {"upper": "#20c45a", "lower": "#f0a31a"}
-        names = {"upper": "A", "lower": "B"}
-        for position in ("upper", "lower"):
+        for position in self.rois:
             x1, y1, x2, y2 = self.roi_to_canvas(self.rois[position])
-            colour = colours[position]
+            colour = COLOURS[position]
             self.canvas.create_rectangle(x1, y1, x2, y2, outline=colour, width=4, tags="roi")
-            self.canvas.create_text(x1 + 8, y1 + 8, text=names[position], fill=colour, anchor="nw", font=("Microsoft JhengHei UI", 14, "bold"), tags="roi")
+            self.canvas.create_text(x1 + 8, y1 + 8, text=NAMES[position], fill=colour, anchor="nw", font=("Microsoft JhengHei UI", 14, "bold"), tags="roi")
             for x, y in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
                 self.canvas.create_rectangle(x - 6, y - 6, x + 6, y + 6, fill=colour, outline="white", tags="roi")
 
     def hit_test(self, x: float, y: float) -> tuple[str | None, str | None, str | None]:
-        for position in ("lower", "upper"):
+        for position in ("standard", "lower", "upper"):
+            if position not in self.rois:
+                continue
             x1, y1, x2, y2 = self.roi_to_canvas(self.rois[position])
             for name, (cx, cy) in {"nw": (x1, y1), "ne": (x2, y1), "sw": (x1, y2), "se": (x2, y2)}.items():
                 if abs(x - cx) <= 11 and abs(y - cy) <= 11:
@@ -165,16 +173,54 @@ class SampleRoiEditor(tk.Toplevel):
     def update_coordinates(self) -> None:
         a = self.rois["upper"]
         b = self.rois["lower"]
-        self.coordinate_label.configure(text=(
+        text = (
             f"A: {a[0]:.3f}, {a[1]:.3f}\n   {a[2]:.3f}, {a[3]:.3f}\n\n"
             f"B: {b[0]:.3f}, {b[1]:.3f}\n   {b[2]:.3f}, {b[3]:.3f}"
-        ))
+        )
+        if "standard" in self.rois:
+            s = self.rois["standard"]
+            text += f"\n\nS: {s[0]:.3f}, {s[1]:.3f}\n   {s[2]:.3f}, {s[3]:.3f}"
+        self.coordinate_label.configure(text=text)
 
     def reset_automatic(self) -> None:
         _split_y, _score, rois = standard_block_rois(read_image(self.image_path), DEFAULT_ROI)
         self.rois = rois
+        self.refresh_standard_button()
         self.draw_rois()
         self.update_coordinates()
+
+    @staticmethod
+    def _rois_overlap(box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]) -> bool:
+        overlap_width = min(box_a[2], box_b[2]) - max(box_a[0], box_b[0])
+        overlap_height = min(box_a[3], box_b[3]) - max(box_a[1], box_b[1])
+        return overlap_width > 0 and overlap_height > 0
+
+    def pick_default_standard_roi(self) -> tuple[float, float, float, float]:
+        size, margin = STANDARD_ROI_SIZE, STANDARD_ROI_MARGIN
+        corners = [
+            (margin, margin, margin + size, margin + size),
+            (1 - margin - size, margin, 1 - margin, margin + size),
+            (margin, 1 - margin - size, margin + size, 1 - margin),
+            (1 - margin - size, 1 - margin - size, 1 - margin, 1 - margin),
+        ]
+        others = [self.rois["upper"], self.rois["lower"]]
+        for corner in corners:
+            if not any(self._rois_overlap(corner, other) for other in others):
+                return corner
+        return corners[0]  # No free corner: placed anyway, user drags it clear.
+
+    def toggle_standard_roi(self) -> None:
+        if "standard" in self.rois:
+            del self.rois["standard"]
+        else:
+            self.rois["standard"] = self.pick_default_standard_roi()
+        self.refresh_standard_button()
+        self.draw_rois()
+        self.update_coordinates()
+
+    def refresh_standard_button(self) -> None:
+        has_standard = "standard" in self.rois
+        self.standard_toggle_button.configure(text="移除標準 S 框" if has_standard else "加入標準 S 框")
 
     def apply(self) -> None:
         try:

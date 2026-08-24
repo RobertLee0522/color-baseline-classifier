@@ -8,6 +8,7 @@ import json
 import re
 import sys
 from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 
 import cv2
@@ -18,7 +19,8 @@ from numpy.lib.stride_tricks import sliding_window_view
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 DEFAULT_ROI = (0.35, 0.35, 0.65, 0.65)
 GRADE_LABEL_PATTERN = re.compile(r"\d+(?:-\d+)?$")
-POSITION_NAMES = {"upper": "上半", "lower": "下半"}
+POSITION_NAMES = {"upper": "上半", "lower": "下半", "standard": "標準 S"}
+SAMPLE_REGION_NAMES = {"upper": "A", "lower": "B", "standard": "S"}
 ROI_CONFIG_FILENAME = "roi_config.json"
 
 DEFAULT_BAND_ROI = (0.02, 0.02, 0.98, 0.98)
@@ -486,18 +488,31 @@ def validate_block_rois(rois: dict[str, list[float] | tuple[float, ...]]) -> dic
 def validate_sample_band_rois(
     rois: dict[str, list[float] | tuple[float, ...]],
 ) -> dict[str, tuple[float, float, float, float]]:
-    """Validate two freely positioned, non-overlapping sample measurement regions."""
+    """Validate the sample measurement regions: required A/B, optional standard S.
+
+    "upper" (A) and "lower" (B) are the sample's own two blocks and are always
+    required. "standard" (S) is an optional third region for a physical
+    reference swatch photographed alongside the sample, used to check how far
+    A and B individually drift from it. Whichever regions are present must not
+    overlap each other.
+    """
+    positions = ["upper", "lower"]
+    if "standard" in rois:
+        positions.append("standard")
     validated = {}
-    for position in ("upper", "lower"):
+    for position in positions:
         values = tuple(float(value) for value in rois.get(position, []))
         if len(values) != 4 or not (0 <= values[0] < values[2] <= 1 and 0 <= values[1] < values[3] <= 1):
-            raise ValueError(f"測試品 {position} 量測框超出圖片範圍")
+            raise ValueError(f"測試品 {SAMPLE_REGION_NAMES[position]} 區量測框超出圖片範圍")
         validated[position] = values
-    upper, lower = validated["upper"], validated["lower"]
-    overlap_width = min(upper[2], lower[2]) - max(upper[0], lower[0])
-    overlap_height = min(upper[3], lower[3]) - max(upper[1], lower[1])
-    if overlap_width > 0 and overlap_height > 0:
-        raise ValueError("測試品的 A 區與 B 區量測框不可重疊")
+    for first, second in combinations(positions, 2):
+        box_a, box_b = validated[first], validated[second]
+        overlap_width = min(box_a[2], box_b[2]) - max(box_a[0], box_b[0])
+        overlap_height = min(box_a[3], box_b[3]) - max(box_a[1], box_b[1])
+        if overlap_width > 0 and overlap_height > 0:
+            raise ValueError(
+                f"測試品的 {SAMPLE_REGION_NAMES[first]} 區與 {SAMPLE_REGION_NAMES[second]} 區量測框不可重疊"
+            )
     return validated
 
 
@@ -581,13 +596,40 @@ def colour_difference(upper: dict, lower: dict) -> dict:
     }
 
 
+def locate_on_difference_scale(value: float, standards_by_difference: list[dict]) -> dict:
+    """Where one ΔE00 value falls among the standards' own pair differences.
+
+    Used both for the sample's own A-B difference and, when a standard S
+    region is measured, for the S-A / S-B differences — all three are ΔE00
+    numbers on the same axis, so the same bracket/interpolation logic applies.
+    """
+    lower_standard = None
+    upper_standard = None
+    for item in standards_by_difference:
+        if item["delta_e"] <= value:
+            lower_standard = item
+        if item["delta_e"] >= value and upper_standard is None:
+            upper_standard = item
+    if lower_standard is None:
+        upper_standard = standards_by_difference[0]
+        position_text = f"低於群組 {upper_standard['label']}"
+    elif upper_standard is None:
+        lower_standard = standards_by_difference[-1]
+        position_text = f"高於群組 {lower_standard['label']}"
+    elif lower_standard["label"] == upper_standard["label"]:
+        position_text = f"接近群組 {lower_standard['label']}"
+    else:
+        position_text = f"介於群組 {lower_standard['label']} ～ {upper_standard['label']}"
+    return {"lower_standard": lower_standard, "upper_standard": upper_standard, "position_text": position_text}
+
+
 def sample_band_comparison(
     image: np.ndarray,
     sample_roi: tuple[float, float, float, float],
     references: list[dict],
     configured_rois: dict[str, list[float] | tuple[float, ...]] | None = None,
 ) -> dict:
-    """Measure two sample regions and compare their relationship with each standard pair."""
+    """Measure the sample's A/B regions (and optional standard S region) and compare their relationship with each standard pair."""
     if configured_rois:
         rois = validate_sample_band_rois(configured_rois)
         split_y = (rois["upper"][3] + rois["lower"][1]) / 2.0
@@ -635,24 +677,21 @@ def sample_band_comparison(
         ({"label": item["label"], "delta_e": item["difference"]["delta_e"]} for item in standard_comparisons),
         key=lambda item: item["delta_e"],
     )
-    sample_delta_e = sample_difference["delta_e"]
-    lower_standard = None
-    upper_standard = None
-    for item in standards_by_difference:
-        if item["delta_e"] <= sample_delta_e:
-            lower_standard = item
-        if item["delta_e"] >= sample_delta_e and upper_standard is None:
-            upper_standard = item
-    if lower_standard is None:
-        upper_standard = standards_by_difference[0]
-        position_text = f"低於群組 {upper_standard['label']}"
-    elif upper_standard is None:
-        lower_standard = standards_by_difference[-1]
-        position_text = f"高於群組 {lower_standard['label']}"
-    elif lower_standard["label"] == upper_standard["label"]:
-        position_text = f"接近群組 {lower_standard['label']}"
-    else:
-        position_text = f"介於群組 {lower_standard['label']} ～ {upper_standard['label']}"
+    sample_scale = locate_on_difference_scale(sample_difference["delta_e"], standards_by_difference)
+
+    standard_reference = None
+    if "standard" in rois:
+        standard_block = measurement_dict(image, rois["standard"], "standard")
+        upper_reference_delta_e = delta_e_2000(standard_block["lab"], blocks[0]["lab"])
+        lower_reference_delta_e = delta_e_2000(standard_block["lab"], blocks[1]["lab"])
+        standard_reference = {
+            "block": standard_block,
+            "upper_delta_e": round(float(upper_reference_delta_e), 4),
+            "lower_delta_e": round(float(lower_reference_delta_e), 4),
+            "upper_scale": locate_on_difference_scale(upper_reference_delta_e, standards_by_difference),
+            "lower_scale": locate_on_difference_scale(lower_reference_delta_e, standards_by_difference),
+        }
+
     return {
         "split_y": round(float(split_y), 6),
         "split_delta_e": round(float(split_score), 4),
@@ -663,10 +702,11 @@ def sample_band_comparison(
         "standard_comparisons": standard_comparisons,
         "difference_scale": {
             "standards": standards_by_difference,
-            "lower_standard": lower_standard,
-            "upper_standard": upper_standard,
-            "position_text": position_text,
+            "lower_standard": sample_scale["lower_standard"],
+            "upper_standard": sample_scale["upper_standard"],
+            "position_text": sample_scale["position_text"],
         },
+        "standard_reference": standard_reference,
     }
 
 

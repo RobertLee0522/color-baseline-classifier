@@ -140,7 +140,8 @@ class ColourGradeApp(tk.Tk):
         tk.Label(left, text="待測樣品", font=("Microsoft JhengHei UI", 14, "bold"), bg="white", fg="#253946").pack(anchor="w", padx=20, pady=(16, 0))
         self.preview_label = tk.Label(left, text="尚未選擇照片\n\n請按下方按鈕開始判斷", justify="center", font=("Microsoft JhengHei UI", 16), fg="#60717d", bg="white")
         self.preview_label.pack(fill="both", expand=True, padx=16, pady=12)
-        tk.Label(left, text="綠框：樣品上半量測區域（A 區）　橘框：樣品下半量測區域（B 區）", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white").pack(pady=(0, 12))
+        self.preview_caption_label = tk.Label(left, text="綠框：樣品上半量測區域（A 區）　橘框：樣品下半量測區域（B 區）", font=("Microsoft JhengHei UI", 10), fg="#5c6973", bg="white")
+        self.preview_caption_label.pack(pady=(0, 12))
 
         result_panel = tk.Frame(body, bg="white", highlightbackground="#d8e0e5", highlightthickness=1)
         result_panel.grid(row=0, column=1, sticky="nsew", padx=(0, 12))
@@ -177,13 +178,15 @@ class ColourGradeApp(tk.Tk):
         self.band_delta_label.pack(side="right")
         self.band_direction_label = tk.Label(difference_panel, text="選擇樣品後顯示", font=("Microsoft JhengHei UI", 9, "bold"), bg="#f7fafb", fg="#60717d")
         self.band_direction_label.pack(anchor="w", padx=10)
-        self.difference_canvas = tk.Canvas(difference_panel, height=58, bg="#f7fafb", highlightthickness=0)
+        self.difference_canvas = tk.Canvas(difference_panel, height=108, bg="#f7fafb", highlightthickness=0)
         self.difference_canvas.pack(fill="x", padx=8)
         self.difference_canvas.bind("<Configure>", lambda _event: self.draw_difference_scale(self.current_difference))
         self.band_values_label = tk.Label(difference_panel, text="", font=("Consolas", 9), bg="#f7fafb", fg="#3f515d", justify="left")
         self.band_values_label.pack(anchor="w", padx=10)
         self.band_standard_label = tk.Label(difference_panel, text="", font=("Microsoft JhengHei UI", 9), bg="#f7fafb", fg="#3f515d", justify="left", wraplength=260)
-        self.band_standard_label.pack(anchor="w", padx=10, pady=(1, 7))
+        self.band_standard_label.pack(anchor="w", padx=10, pady=(1, 3))
+        self.reference_label = tk.Label(difference_panel, text="", font=("Microsoft JhengHei UI", 9), bg="#f7fafb", fg="#3f515d", justify="left", wraplength=260)
+        self.reference_label.pack(anchor="w", padx=10, pady=(0, 7))
 
         self.detail_label = tk.Label(result_panel, text="", font=("Microsoft JhengHei UI", 10), bg="white", fg="#3f515d", justify="left", anchor="nw", wraplength=275)
         self.detail_label.pack(fill="both", expand=True, padx=22, pady=(7, 10))
@@ -292,9 +295,13 @@ class ColourGradeApp(tk.Tk):
         preview = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
         width, height = preview.size
         draw = ImageDraw.Draw(preview)
+        standard_reference = result.get("band_comparison", {}).get("standard_reference") if result else None
         if result and result.get("blocks"):
-            colours = {"upper": "#20b86a", "lower": "#e58b27"}
-            for block in result["blocks"]:
+            colours = {"upper": "#20b86a", "lower": "#e58b27", "standard": "#3f7bf0"}
+            preview_blocks = list(result["blocks"])
+            if standard_reference:
+                preview_blocks.append(standard_reference["block"])
+            for block in preview_blocks:
                 x1, y1, x2, y2 = block["roi"]
                 draw.rectangle(
                     (round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)),
@@ -307,6 +314,10 @@ class ColourGradeApp(tk.Tk):
         preview.thumbnail((610, 545), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
+        caption = "綠框：樣品上半量測區域（A 區）　橘框：樣品下半量測區域（B 區）"
+        if standard_reference:
+            caption += "　藍框：標準 S 區"
+        self.preview_caption_label.configure(text=caption)
 
     def show_result(self, result: dict) -> None:
         confidence_map = {
@@ -391,6 +402,16 @@ class ColourGradeApp(tk.Tk):
             f"樣品對比差 {contrast:+.2f}　關係偏差 {standard['relationship_delta_e']:.2f}\n"
             f"差值位置：{position_text}　({source_text})"
         ))
+        standard_reference = comparison.get("standard_reference")
+        if standard_reference:
+            block = standard_reference["block"]
+            self.reference_label.configure(text=(
+                f"標準 S：RGB {', '.join(map(str, block['rgb']))}　{block['hex']}\n"
+                f"S－A ΔE00 {standard_reference['upper_delta_e']:.2f}　{standard_reference['upper_scale']['position_text']}\n"
+                f"S－B ΔE00 {standard_reference['lower_delta_e']:.2f}　{standard_reference['lower_scale']['position_text']}"
+            ))
+        else:
+            self.reference_label.configure(text="")
         self.draw_difference_scale(comparison)
 
     def draw_difference_scale(self, comparison: dict | None) -> None:
@@ -403,7 +424,11 @@ class ColourGradeApp(tk.Tk):
         difference = comparison["sample_difference"]
         scale = comparison["difference_scale"]
         standards = scale["standards"]
-        max_value = max(3.0, float(difference["delta_e"]), *(float(item["delta_e"]) for item in standards)) * 1.12
+        standard_reference = comparison.get("standard_reference")
+        values = [float(difference["delta_e"]), *(float(item["delta_e"]) for item in standards)]
+        if standard_reference:
+            values += [float(standard_reference["upper_delta_e"]), float(standard_reference["lower_delta_e"])]
+        max_value = max(3.0, *values) * 1.12
         value_to_x = lambda value: left + float(value) / max_value * (right - left)
         self.difference_canvas.create_line(left, y, right, y, fill="#aebbc3", width=3)
         for item in standards:
@@ -424,7 +449,26 @@ class ColourGradeApp(tk.Tk):
             )
         marker_x = value_to_x(difference["delta_e"])
         self.difference_canvas.create_polygon(marker_x, y - 8, marker_x - 6, y - 17, marker_x + 6, y - 17, fill="#d65a3a", outline="")
-        self.difference_canvas.create_text(marker_x, 3, text=f"樣品 {difference['delta_e']:.2f}", fill="#b4432b", font=("Consolas", 8, "bold"))
+        self.difference_canvas.create_text(marker_x, 3, text=f"A－B {difference['delta_e']:.2f}", fill="#b4432b", font=("Consolas", 8, "bold"))
+
+        # S-A / S-B: how far each sample region drifts from the physically
+        # measured standard S, plotted on the same ΔE00 axis as everything
+        # else so their colour-segment position reads directly off the ruler.
+        if standard_reference:
+            markers = (
+                ("upper_delta_e", "S－A", "#7a3fc4", 0),
+                ("lower_delta_e", "S－B", "#0f8f6b", 1),
+            )
+            for key, label, colour, row in markers:
+                x = value_to_x(standard_reference[key])
+                top = y + 42 + row * 23
+                self.difference_canvas.create_line(x, y + 8, x, top - 6, fill=colour, width=2)
+                self.difference_canvas.create_polygon(x, top - 6, x - 5, top, x + 5, top, fill=colour, outline="")
+                anchor = "e" if x > width * 0.72 else "w" if x < width * 0.28 else "center"
+                self.difference_canvas.create_text(
+                    x, top + 8, text=f"{label} {standard_reference[key]:.2f}",
+                    fill=colour, font=("Consolas", 8, "bold"), anchor=anchor,
+                )
 
     def show_standard_selection(self, label: str, position: str, matched: bool = False) -> None:
         record = next(
