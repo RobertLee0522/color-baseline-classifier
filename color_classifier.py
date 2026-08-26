@@ -1052,6 +1052,8 @@ def load_grade_config(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return config
+    if not isinstance(data, dict):
+        return config
     for key in ("pass_min_level", "pass_max_level"):
         if key in data:
             config[key] = data[key]

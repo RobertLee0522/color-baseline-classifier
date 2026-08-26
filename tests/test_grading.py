@@ -61,6 +61,41 @@ class LoadGradeConfigTests(unittest.TestCase):
             config = load_grade_config(path)
             self.assertEqual(config, DEFAULT_GRADE_CONFIG)
 
+    def test_valid_json_array_falls_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text("[1, 2, 3]", encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config, DEFAULT_GRADE_CONFIG)
+
+    def test_valid_json_number_falls_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text("42", encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config, DEFAULT_GRADE_CONFIG)
+
+    def test_valid_json_null_falls_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text("null", encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config, DEFAULT_GRADE_CONFIG)
+
+    def test_valid_json_boolean_falls_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text("true", encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config, DEFAULT_GRADE_CONFIG)
+
+    def test_valid_json_string_falls_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text('"just a string"', encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config, DEFAULT_GRADE_CONFIG)
+
 
 class OperatorHintTests(unittest.TestCase):
     def _result(self, **overrides):
