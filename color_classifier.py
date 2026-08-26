@@ -23,6 +23,18 @@ POSITION_NAMES = {"upper": "上半", "lower": "下半", "standard": "標準 S"}
 SAMPLE_REGION_NAMES = {"upper": "A", "lower": "B", "standard": "S"}
 ROI_CONFIG_FILENAME = "roi_config.json"
 
+DEFAULT_GRADE_CONFIG: dict = {
+    "pass_min_level": 1,
+    "pass_max_level": 3,
+    "level_names": {
+        "1": "優良",
+        "2": "正常",
+        "3": "普通",
+        "4": "品質較差",
+        "5": "不良",
+    },
+}
+
 DEFAULT_BAND_ROI = (0.02, 0.02, 0.98, 0.98)
 BAND_MERGE_DELTA_E = 0.5
 BAND_EDGE_SENSITIVITY = 10.0
@@ -1029,6 +1041,42 @@ def classify_image(
         "nearest": [{**item, "gap": round(item["gap"], 3)} for item in candidates[:5]],
         "band_comparison": band_comparison,
     }
+
+
+def load_grade_config(path: Path) -> dict:
+    """Load the operator-facing grade config, falling back to defaults if missing or broken."""
+    config = json.loads(json.dumps(DEFAULT_GRADE_CONFIG))  # deep copy; never mutate the default
+    if not path.exists():
+        return config
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return config
+    for key in ("pass_min_level", "pass_max_level"):
+        if key in data:
+            config[key] = data[key]
+    if isinstance(data.get("level_names"), dict):
+        config["level_names"].update(data["level_names"])
+    return config
+
+
+def grade_summary(scale: dict, grade_config: dict) -> dict:
+    """Turn the continuous 1.0-5.0 grade estimate into an operator-facing level and pass/fail.
+
+    Rounds half up (2.5 -> 3), not Python's banker's rounding, so the level an
+    operator sees matches what the number itself would suggest.
+    """
+    level = min(5, max(1, int(float(scale["estimated_value"]) + 0.5)))
+    level_name = grade_config["level_names"].get(str(level), f"第{level}級")
+    passed = grade_config["pass_min_level"] <= level <= grade_config["pass_max_level"]
+    return {"level": level, "level_name": level_name, "pass": passed}
+
+
+def operator_hint(result: dict) -> str | None:
+    """One-line warning for the operator screen; None when the result is clean."""
+    if result["confidence"] == "low" or result["weak_boundary"] or result["out_of_range"]:
+        return "建議重新拍攝確認"
+    return None
 
 
 def classify(args: argparse.Namespace) -> int:
