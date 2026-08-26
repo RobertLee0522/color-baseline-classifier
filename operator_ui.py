@@ -145,7 +145,13 @@ class OperatorApp(tk.Tk):
             result_frame, text="—", font=("Microsoft JhengHei UI", 64, "bold"),
             bg=PAGE_BG, fg=NEUTRAL_COLOUR,
         )
-        self.grade_label.pack(pady=(20, 6))
+        self.grade_label.pack(pady=(20, 2))
+
+        self.estimate_label = tk.Label(
+            result_frame, text="", font=("Microsoft JhengHei UI", 13),
+            bg=PAGE_BG, fg=STATUS_COLOUR,
+        )
+        self.estimate_label.pack(pady=(0, 6))
 
         self.scale_canvas = tk.Canvas(result_frame, height=90, bg=PAGE_BG, highlightthickness=0)
         self.scale_canvas.pack(fill="x", padx=10, pady=(0, 8))
@@ -205,11 +211,13 @@ class OperatorApp(tk.Tk):
 
     def show_success(self, result: dict) -> None:
         self.grade_label.configure(text=f"色段：{result['grade']}", fg=NEUTRAL_COLOUR)
+        self.estimate_label.configure(text=f"換算約：{result['scale']['estimated_value']:.2f}")
         self.hint_label.configure(text=operator_hint(result) or "")
         self.draw_scale(result)
 
     def show_failure(self) -> None:
         self.grade_label.configure(text="⚠ 無法辨識", fg=FAIL_COLOUR)
+        self.estimate_label.configure(text="")
         self.hint_label.configure(text="請確認拍照方式後重新拍攝，或按「調整框位置」確認框有沒有對到樣品")
         self.status_label.configure(text="")
         # Clear any previously shown thumbnail so a failed photo never appears
