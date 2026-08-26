@@ -25,6 +25,7 @@ from color_classifier import (
     ROI_CONFIG_FILENAME,
     build_database,
     classify_image,
+    render_annotated_preview,
 )
 
 
@@ -60,6 +61,23 @@ def database_needs_rebuild(database: dict | None) -> bool:
     return any(path.stat().st_mtime_ns > database_time for path in sources)
 
 
+def rebuild_colour_database() -> None:
+    build_database(argparse.Namespace(
+        references=str(REFERENCE_DIR), database=str(DATABASE_PATH), roi=DEFAULT_ROI
+    ))
+
+
+def load_or_build_database() -> dict | None:
+    """Load the colour database, rebuilding it first if the standards changed."""
+    database = None
+    if DATABASE_PATH.exists():
+        database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
+    if database_needs_rebuild(database):
+        rebuild_colour_database()
+        database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
+    return database
+
+
 class ColourGradeApp(tk.Tk):
     def __init__(self, initial_image: Path | None = None) -> None:
         super().__init__()
@@ -86,21 +104,13 @@ class ColourGradeApp(tk.Tk):
 
     def ensure_database(self) -> dict | None:
         try:
-            database = None
-            if DATABASE_PATH.exists():
-                database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
-            if database_needs_rebuild(database):
-                self.build_database()
-                database = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
-            return database
+            return load_or_build_database()
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showerror("無法建立資料庫", str(exc))
             return None
 
     def build_database(self) -> None:
-        build_database(argparse.Namespace(
-            references=str(REFERENCE_DIR), database=str(DATABASE_PATH), roi=DEFAULT_ROI
-        ))
+        rebuild_colour_database()
 
     def create_layout(self) -> None:
         style = ttk.Style(self)
@@ -292,25 +302,21 @@ class ColourGradeApp(tk.Tk):
         image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError("無法讀取此圖片")
-        preview = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-        width, height = preview.size
-        draw = ImageDraw.Draw(preview)
         standard_reference = result.get("band_comparison", {}).get("standard_reference") if result else None
         if result and result.get("blocks"):
-            colours = {"upper": "#20b86a", "lower": "#e58b27", "standard": "#3f7bf0"}
-            preview_blocks = list(result["blocks"])
-            if standard_reference:
-                preview_blocks.append(standard_reference["block"])
-            for block in preview_blocks:
-                x1, y1, x2, y2 = block["roi"]
-                draw.rectangle(
-                    (round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)),
-                    outline=colours.get(block["position"], "#20b86a"),
-                    width=max(4, min(width, height) // 160),
-                )
+            canvas = render_annotated_preview(image, result)
         else:
+            canvas = image.copy()
+            height, width = canvas.shape[:2]
             x1, y1, x2, y2 = self.database["roi"]
-            draw.rectangle((round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)), outline="#20b86a", width=max(3, min(width, height) // 180))
+            cv2.rectangle(
+                canvas,
+                (round(x1 * width), round(y1 * height)),
+                (round(x2 * width), round(y2 * height)),
+                (106, 184, 32),
+                max(3, min(width, height) // 180),
+            )
+        preview = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
         preview.thumbnail((610, 545), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
