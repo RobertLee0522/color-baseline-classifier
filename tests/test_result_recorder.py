@@ -53,14 +53,12 @@ class SaveClassificationRecordTests(unittest.TestCase):
             ],
             "band_comparison": {},
         }
-        self.grade_info = {"level": 2, "level_name": "正常", "pass": True}
-        self.grade_config = {"pass_min_level": 1, "pass_max_level": 3, "level_names": {"2": "正常"}}
         self.database_path = root / "color_database.json"
 
     def _save(self):
         return save_classification_record(
-            self.image_path, self.result, self.grade_info, self.grade_config,
-            self.database_path, "automatic", self.output_root,
+            self.image_path, self.result,
+            self.database_path, "manual", self.output_root,
         )
 
     def test_creates_all_expected_files(self):
@@ -78,17 +76,14 @@ class SaveClassificationRecordTests(unittest.TestCase):
         folder = self._save()
         record = json.loads((folder / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(record["source_image"], "ABC.png")
-        self.assertEqual(record["roi_source"], "automatic")
-        self.assertEqual(record["operator_view"], self.grade_info)
+        self.assertEqual(record["roi_source"], "manual")
         self.assertEqual(record["classification"]["grade"], "1-2")
         self.assertIn("saved_at", record)
 
-    def test_summary_mentions_level_and_pass(self):
+    def test_summary_mentions_grade(self):
         folder = self._save()
         summary = (folder / "summary.txt").read_text(encoding="utf-8")
-        self.assertIn("第 2 級", summary)
-        self.assertIn("正常", summary)
-        self.assertIn("合格：是", summary)
+        self.assertIn("色段：1-2", summary)
 
     def test_repeated_save_does_not_overwrite(self):
         folder_one = self._save()
@@ -104,8 +99,8 @@ class SaveClassificationRecordTests(unittest.TestCase):
         del broken_result["blocks"]
         with self.assertRaises(KeyError):
             save_classification_record(
-                self.image_path, broken_result, self.grade_info, self.grade_config,
-                self.database_path, "automatic", self.output_root,
+                self.image_path, broken_result,
+                self.database_path, "manual", self.output_root,
             )
         if self.output_root.exists():
             self.assertEqual(list(self.output_root.iterdir()), [])

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Factory-floor HMI for the two-block colour grading check.
 
-Shows only what an operator needs: the grade level, pass/fail, and a save
-button. No ΔE numbers, no confidence scores, no manual ROI adjustment — those
-stay in color_ui.py for engineers.
+Shows only what an operator needs: which colour segment the sample falls
+into. No ΔE numbers, no confidence scores, no pass/fail judgement.
+
+Measurement always uses a fixed, manually-adjustable box that is remembered
+between runs, instead of automatic boundary detection -- on real production
+photos the automatic detection was found to pick the wrong region often
+enough that a remembered manual box is more reliable in practice.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import tkinter as tk
 from pathlib import Path
@@ -18,27 +23,35 @@ from PIL import Image, ImageTk
 
 from color_classifier import (
     classify_image,
-    grade_summary,
-    load_grade_config,
     operator_hint,
     read_image,
     render_annotated_preview,
+    validate_sample_band_rois,
 )
 from color_ui import DATABASE_PATH, load_or_build_database
 from result_recorder import save_classification_record
+from sample_roi_editor import SampleRoiEditor
 
 
 APP_DIR = Path(__file__).resolve().parent
-GRADE_CONFIG_PATH = APP_DIR / "grade_config.json"
+ROI_STATE_PATH = APP_DIR / "operator_roi_state.json"
 TEST_RECORDS_DIR = APP_DIR / "test_records"
 LOG_PATH = APP_DIR / "operator_ui.log"
 
-PASS_COLOUR = "#1f8a4c"
+NEUTRAL_COLOUR = "#123b55"
 FAIL_COLOUR = "#c23b2e"
-NEUTRAL_COLOUR = "#5c6973"
+STATUS_COLOUR = "#5c6973"
 PAGE_BG = "#f4f6f8"
 
 CANNOT_GRADE_MESSAGE = "目前無法辨識，請聯絡工程人員。"
+
+# Starting point before the operator has ever adjusted the box. Expected to
+# need adjusting once for a given camera/rig setup; after that it is
+# remembered in ROI_STATE_PATH and reused automatically.
+DEFAULT_SAMPLE_ROIS: dict[str, tuple[float, float, float, float]] = {
+    "upper": (0.35, 0.38, 0.65, 0.48),
+    "lower": (0.35, 0.52, 0.65, 0.62),
+}
 
 
 def configure_logging() -> None:
@@ -50,6 +63,23 @@ def configure_logging() -> None:
     )
 
 
+def load_roi_state() -> dict[str, tuple[float, float, float, float]]:
+    """Load the last-remembered measurement box; fall back to the starting default."""
+    if ROI_STATE_PATH.exists():
+        try:
+            data = json.loads(ROI_STATE_PATH.read_text(encoding="utf-8"))
+            return validate_sample_band_rois(data)
+        except (OSError, ValueError):
+            logging.exception("Failed to load operator_roi_state.json; using default box")
+    return dict(DEFAULT_SAMPLE_ROIS)
+
+
+def save_roi_state(rois: dict[str, tuple[float, float, float, float]]) -> None:
+    """Persist the current measurement box so the next run starts from it."""
+    payload = {position: list(box) for position, box in rois.items()}
+    ROI_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 class OperatorApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -58,11 +88,11 @@ class OperatorApp(tk.Tk):
         self.minsize(820, 640)
         self.configure(bg=PAGE_BG)
 
-        self.grade_config = load_grade_config(GRADE_CONFIG_PATH)
+        self.sample_rois = load_roi_state()
         self.current_image_path: Path | None = None
         self.current_result: dict | None = None
-        self.current_grade_info: dict | None = None
         self.preview_image: ImageTk.PhotoImage | None = None
+        self.roi_editor: SampleRoiEditor | None = None
 
         self.create_layout()
         self.database = self.load_database()
@@ -84,21 +114,22 @@ class OperatorApp(tk.Tk):
         )
         style.map("Choose.TButton", background=[("active", "#0d5272")])
         style.configure(
-            "Save.TButton", font=("Microsoft JhengHei UI", 16, "bold"),
-            padding=(28, 16), background=PASS_COLOUR, foreground="white",
+            "Adjust.TButton", font=("Microsoft JhengHei UI", 12, "bold"),
+            padding=(16, 10),
         )
-        style.map(
-            "Save.TButton",
-            background=[("active", "#166238"), ("disabled", "#c7d0d4")],
-            foreground=[("disabled", "#8a9399")],
-        )
+        style.map("Adjust.TButton", foreground=[("disabled", "#9aa5ab")])
 
         tk.Label(
             self, text="色差檢測", font=("Microsoft JhengHei UI", 22, "bold"),
             bg=PAGE_BG, fg="#123b55",
         ).pack(pady=(18, 4))
 
-        ttk.Button(self, text="選擇照片", style="Choose.TButton", command=self.choose_image).pack(pady=(2, 10))
+        button_row = tk.Frame(self, bg=PAGE_BG)
+        button_row.pack(pady=(2, 10))
+        ttk.Button(button_row, text="選擇照片", style="Choose.TButton", command=self.choose_image).pack(side="left", padx=6)
+        self.adjust_button = ttk.Button(button_row, text="調整框位置", style="Adjust.TButton", command=self.open_roi_editor)
+        self.adjust_button.pack(side="left", padx=6)
+        self.adjust_button.state(["disabled"])
 
         self.preview_label = tk.Label(self, text="尚未選擇照片", font=("Microsoft JhengHei UI", 12), fg="#60717d", bg=PAGE_BG)
         self.preview_label.pack(pady=(0, 6))
@@ -107,16 +138,10 @@ class OperatorApp(tk.Tk):
         result_frame.pack(fill="both", expand=True, padx=30, pady=(4, 4))
 
         self.grade_label = tk.Label(
-            result_frame, text="—", font=("Microsoft JhengHei UI", 60, "bold"),
+            result_frame, text="—", font=("Microsoft JhengHei UI", 64, "bold"),
             bg=PAGE_BG, fg=NEUTRAL_COLOUR,
         )
-        self.grade_label.pack(pady=(6, 2))
-
-        self.pass_label = tk.Label(
-            result_frame, text="", font=("Microsoft JhengHei UI", 36, "bold"),
-            bg=PAGE_BG, fg="white",
-        )
-        self.pass_label.pack(fill="x", padx=40, pady=(2, 8), ipady=14)
+        self.grade_label.pack(pady=(20, 6))
 
         self.hint_label = tk.Label(
             result_frame, text="", font=("Microsoft JhengHei UI", 14, "bold"),
@@ -124,9 +149,11 @@ class OperatorApp(tk.Tk):
         )
         self.hint_label.pack(pady=(0, 6))
 
-        self.save_button = ttk.Button(self, text="保存結果", style="Save.TButton", command=self.save_result)
-        self.save_button.pack(pady=(4, 20))
-        self.save_button.state(["disabled"])
+        self.status_label = tk.Label(
+            result_frame, text="", font=("Microsoft JhengHei UI", 10),
+            bg=PAGE_BG, fg=STATUS_COLOUR,
+        )
+        self.status_label.pack(pady=(0, 10))
 
     def choose_image(self) -> None:
         path = filedialog.askopenfilename(
@@ -142,22 +169,22 @@ class OperatorApp(tk.Tk):
             messagebox.showerror("尚未就緒", CANNOT_GRADE_MESSAGE)
             return
         self.current_image_path = path
+        self.adjust_button.state(["!disabled"])
         try:
-            # Any failure in this whole block — classification itself, grade
-            # lookup (e.g. a malformed grade_config.json), or building/showing
-            # the preview — reads as "can't grade this photo" to the operator,
-            # not a bug to expose on this screen. Widened deliberately so a
-            # crash after a successful classify_image() can't leave a stale
-            # verdict from the previous photo on screen.
-            result = classify_image(path, DATABASE_PATH)
+            # Any failure in this whole block -- classification itself, or
+            # building/showing the preview -- reads as "can't grade this
+            # photo" to the operator, not a bug to expose on this screen.
+            # Widened deliberately so a crash after a successful
+            # classify_image() can't leave a stale result from the previous
+            # photo on screen.
+            result = classify_image(path, DATABASE_PATH, self.sample_rois)
             self.current_result = result
-            self.current_grade_info = grade_summary(result["scale"], self.grade_config)
             self.show_preview(path, result)
-            self.show_success(result, self.current_grade_info)
+            self.show_success(result)
+            self.auto_save(path, result)
         except Exception:
             logging.exception("Failed to analyse %s", path)
             self.current_result = None
-            self.current_grade_info = None
             self.show_failure()
 
     def show_preview(self, path: Path, result: dict) -> None:
@@ -168,44 +195,43 @@ class OperatorApp(tk.Tk):
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
 
-    def show_success(self, result: dict, grade_info: dict) -> None:
-        self.grade_label.configure(
-            text=f"第 {grade_info['level']} 級｜{grade_info['level_name']}", fg="#123b55",
-        )
-        colour = PASS_COLOUR if grade_info["pass"] else FAIL_COLOUR
-        text = "✓ 合格" if grade_info["pass"] else "✗ 不合格"
-        self.pass_label.configure(text=text, bg=colour, fg="white")
+    def show_success(self, result: dict) -> None:
+        self.grade_label.configure(text=f"色段：{result['grade']}", fg=NEUTRAL_COLOUR)
         self.hint_label.configure(text=operator_hint(result) or "")
-        self.save_button.state(["!disabled"])
 
     def show_failure(self) -> None:
         self.grade_label.configure(text="⚠ 無法辨識", fg=FAIL_COLOUR)
-        self.pass_label.configure(text="請確認拍照方式後重新拍攝", bg=PAGE_BG, fg=FAIL_COLOUR)
-        self.hint_label.configure(text="")
-        self.save_button.state(["disabled"])
+        self.hint_label.configure(text="請確認拍照方式後重新拍攝，或按「調整框位置」確認框有沒有對到樣品")
+        self.status_label.configure(text="")
         # Clear any previously shown thumbnail so a failed photo never appears
         # next to a stale successful preview from an earlier, different photo.
         self.preview_image = None
         self.preview_label.configure(image="", text="尚未選擇照片")
 
-    def save_result(self) -> None:
-        if not (self.current_image_path and self.current_result and self.current_grade_info):
-            return
+    def auto_save(self, path: Path, result: dict) -> None:
         try:
-            folder = save_classification_record(
-                self.current_image_path,
-                self.current_result,
-                self.current_grade_info,
-                self.grade_config,
-                DATABASE_PATH,
-                "automatic",
-                TEST_RECORDS_DIR,
-            )
+            folder = save_classification_record(path, result, DATABASE_PATH, "manual", TEST_RECORDS_DIR)
         except (OSError, ValueError):
             logging.exception("Failed to save classification record")
+            self.status_label.configure(text="")
             messagebox.showerror("保存失敗", "無法保存本次結果，請聯絡工程人員。")
             return
-        messagebox.showinfo("已保存", f"本次辨識結果已保存：\n{folder}")
+        self.status_label.configure(text=f"已保存：{folder.name}")
+
+    def open_roi_editor(self) -> None:
+        if self.current_image_path is None:
+            return
+        if self.roi_editor is not None and self.roi_editor.winfo_exists():
+            self.roi_editor.lift()
+            self.roi_editor.focus_force()
+            return
+        self.roi_editor = SampleRoiEditor(self, self.current_image_path, self.sample_rois, self.apply_rois)
+
+    def apply_rois(self, rois: dict[str, tuple[float, float, float, float]]) -> None:
+        self.sample_rois = rois
+        save_roi_state(rois)
+        if self.current_image_path is not None:
+            self.analyse(self.current_image_path)
 
 
 def main() -> int:

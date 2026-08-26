@@ -46,3 +46,7 @@ venv/
 
 # Saved operator classification records (generated at runtime)
 test_records/
+
+# Per-machine operator UI state and logs (generated at runtime)
+operator_roi_state.json
+operator_ui.log

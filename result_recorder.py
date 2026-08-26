@@ -24,8 +24,6 @@ def _unique_folder(root: Path, base_name: str) -> Path:
 def save_classification_record(
     image_path: Path,
     result: dict,
-    grade_info: dict,
-    grade_config: dict,
     database_path: Path,
     roi_source: str,
     output_root: Path,
@@ -54,8 +52,6 @@ def save_classification_record(
             "source_path": str(image_path),
             "database_path": str(database_path),
             "roi_source": roi_source,
-            "grade_config": grade_config,
-            "operator_view": grade_info,
             "classification": result,
         }
         (folder / "result.json").write_text(
@@ -67,8 +63,7 @@ def save_classification_record(
             "============",
             f"保存時間：{now.strftime('%Y-%m-%d %H:%M:%S')}",
             f"原始照片：{image_path.name}",
-            f"等級：第 {grade_info['level']} 級｜{grade_info['level_name']}",
-            f"合格：{'是' if grade_info['pass'] else '否'}",
+            f"色段：{result['grade']}",
             f"樣品上下色差 ΔE00：{result['sample_delta_e']:.2f}",
             f"標準 {result['grade']} 色差 ΔE00：{result['standard_delta_e']:.2f}",
             f"信心度：{result['confidence']}",
