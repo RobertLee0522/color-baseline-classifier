@@ -8,6 +8,7 @@ stay in color_ui.py for engineers.
 
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -30,11 +31,23 @@ from result_recorder import save_classification_record
 APP_DIR = Path(__file__).resolve().parent
 GRADE_CONFIG_PATH = APP_DIR / "grade_config.json"
 TEST_RECORDS_DIR = APP_DIR / "test_records"
+LOG_PATH = APP_DIR / "operator_ui.log"
 
 PASS_COLOUR = "#1f8a4c"
 FAIL_COLOUR = "#c23b2e"
 NEUTRAL_COLOUR = "#5c6973"
 PAGE_BG = "#f4f6f8"
+
+CANNOT_GRADE_MESSAGE = "目前無法辨識，請聯絡工程人員。"
+
+
+def configure_logging() -> None:
+    """Send real exception detail to a log file; the operator screen never shows it."""
+    logging.basicConfig(
+        filename=str(LOG_PATH),
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
 
 
 class OperatorApp(tk.Tk):
@@ -57,8 +70,9 @@ class OperatorApp(tk.Tk):
     def load_database(self) -> dict | None:
         try:
             return load_or_build_database()
-        except (OSError, ValueError) as exc:
-            messagebox.showerror("無法建立標準資料庫", str(exc))
+        except (OSError, ValueError):
+            logging.exception("Failed to load or build the colour database")
+            messagebox.showerror("無法建立標準資料庫", CANNOT_GRADE_MESSAGE)
             return None
 
     def create_layout(self) -> None:
@@ -125,22 +139,26 @@ class OperatorApp(tk.Tk):
 
     def analyse(self, path: Path) -> None:
         if self.database is None:
-            messagebox.showerror("尚未就緒", "目前無法辨識，請聯絡工程人員。")
+            messagebox.showerror("尚未就緒", CANNOT_GRADE_MESSAGE)
             return
         self.current_image_path = path
         try:
+            # Any failure in this whole block — classification itself, grade
+            # lookup (e.g. a malformed grade_config.json), or building/showing
+            # the preview — reads as "can't grade this photo" to the operator,
+            # not a bug to expose on this screen. Widened deliberately so a
+            # crash after a successful classify_image() can't leave a stale
+            # verdict from the previous photo on screen.
             result = classify_image(path, DATABASE_PATH)
+            self.current_result = result
+            self.current_grade_info = grade_summary(result["scale"], self.grade_config)
+            self.show_preview(path, result)
+            self.show_success(result, self.current_grade_info)
         except Exception:
-            # Any failure here means "can't grade this photo" from the
-            # operator's point of view, not a bug to expose on this screen.
+            logging.exception("Failed to analyse %s", path)
             self.current_result = None
             self.current_grade_info = None
             self.show_failure()
-            return
-        self.current_result = result
-        self.current_grade_info = grade_summary(result["scale"], self.grade_config)
-        self.show_preview(path, result)
-        self.show_success(result, self.current_grade_info)
 
     def show_preview(self, path: Path, result: dict) -> None:
         image = read_image(path)
@@ -165,6 +183,10 @@ class OperatorApp(tk.Tk):
         self.pass_label.configure(text="請確認拍照方式後重新拍攝", bg=PAGE_BG, fg=FAIL_COLOUR)
         self.hint_label.configure(text="")
         self.save_button.state(["disabled"])
+        # Clear any previously shown thumbnail so a failed photo never appears
+        # next to a stale successful preview from an earlier, different photo.
+        self.preview_image = None
+        self.preview_label.configure(image="", text="尚未選擇照片")
 
     def save_result(self) -> None:
         if not (self.current_image_path and self.current_result and self.current_grade_info):
@@ -179,13 +201,15 @@ class OperatorApp(tk.Tk):
                 "automatic",
                 TEST_RECORDS_DIR,
             )
-        except OSError as exc:
-            messagebox.showerror("保存失敗", str(exc))
+        except (OSError, ValueError):
+            logging.exception("Failed to save classification record")
+            messagebox.showerror("保存失敗", "無法保存本次結果，請聯絡工程人員。")
             return
         messagebox.showinfo("已保存", f"本次辨識結果已保存：\n{folder}")
 
 
 def main() -> int:
+    configure_logging()
     app = OperatorApp()
     app.mainloop()
     return 0

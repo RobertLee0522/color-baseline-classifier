@@ -97,6 +97,19 @@ class SaveClassificationRecordTests(unittest.TestCase):
         self.assertTrue(folder_one.exists())
         self.assertTrue(folder_two.exists())
 
+    def test_failure_partway_through_leaves_no_partial_folder(self):
+        # Missing "blocks" makes render_annotated_preview raise KeyError after
+        # the folder (and original.<ext>) have already been written.
+        broken_result = dict(self.result)
+        del broken_result["blocks"]
+        with self.assertRaises(KeyError):
+            save_classification_record(
+                self.image_path, broken_result, self.grade_info, self.grade_config,
+                self.database_path, "automatic", self.output_root,
+            )
+        if self.output_root.exists():
+            self.assertEqual(list(self.output_root.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,36 @@ class LoadGradeConfigTests(unittest.TestCase):
             config = load_grade_config(path)
             self.assertEqual(config, DEFAULT_GRADE_CONFIG)
 
+    def test_non_int_pass_max_level_falls_back_to_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text('{"pass_max_level": "3"}', encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config["pass_max_level"], DEFAULT_GRADE_CONFIG["pass_max_level"])
+            self.assertIsInstance(config["pass_max_level"], int)
+
+    def test_non_int_pass_min_level_falls_back_to_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text('{"pass_min_level": 1.5}', encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config["pass_min_level"], DEFAULT_GRADE_CONFIG["pass_min_level"])
+
+    def test_boolean_pass_level_falls_back_to_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text('{"pass_max_level": true}', encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config["pass_max_level"], DEFAULT_GRADE_CONFIG["pass_max_level"])
+            self.assertNotIsInstance(config["pass_max_level"], bool)
+
+    def test_valid_int_pass_level_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade_config.json"
+            path.write_text('{"pass_max_level": 4}', encoding="utf-8")
+            config = load_grade_config(path)
+            self.assertEqual(config["pass_max_level"], 4)
+
 
 class OperatorHintTests(unittest.TestCase):
     def _result(self, **overrides):

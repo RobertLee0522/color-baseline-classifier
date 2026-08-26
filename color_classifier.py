@@ -1056,7 +1056,11 @@ def load_grade_config(path: Path) -> dict:
         return config
     for key in ("pass_min_level", "pass_max_level"):
         if key in data:
-            config[key] = data[key]
+            value = data[key]
+            # bool is a subclass of int in Python, but a JSON true/false here is
+            # a typo, not a level number, so it must not slip through as 0/1.
+            if isinstance(value, int) and not isinstance(value, bool):
+                config[key] = value
     if isinstance(data.get("level_names"), dict):
         config["level_names"].update(data["level_names"])
     return config
@@ -1077,7 +1081,7 @@ def grade_summary(scale: dict, grade_config: dict) -> dict:
 def operator_hint(result: dict) -> str | None:
     """One-line warning for the operator screen; None when the result is clean."""
     if result["confidence"] == "low" or result["weak_boundary"] or result["out_of_range"]:
-        return "建議重新拍攝確認"
+        return "⚠ 建議重新拍攝確認"
     return None
 
 
