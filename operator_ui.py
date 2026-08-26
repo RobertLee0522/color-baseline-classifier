@@ -93,9 +93,13 @@ class OperatorApp(tk.Tk):
         self.current_result: dict | None = None
         self.preview_image: ImageTk.PhotoImage | None = None
         self.roi_editor: SampleRoiEditor | None = None
+        self.database: dict | None = None  # set below; declared first so an
+        # early <Configure> (e.g. during create_layout's widget packing)
+        # can safely call draw_scale() before load_database() has run.
 
         self.create_layout()
         self.database = self.load_database()
+        self.after_idle(lambda: self.draw_scale(self.current_result))
 
     def load_database(self) -> dict | None:
         try:
@@ -142,6 +146,10 @@ class OperatorApp(tk.Tk):
             bg=PAGE_BG, fg=NEUTRAL_COLOUR,
         )
         self.grade_label.pack(pady=(20, 6))
+
+        self.scale_canvas = tk.Canvas(result_frame, height=90, bg=PAGE_BG, highlightthickness=0)
+        self.scale_canvas.pack(fill="x", padx=10, pady=(0, 8))
+        self.scale_canvas.bind("<Configure>", lambda _event: self.draw_scale(self.current_result))
 
         self.hint_label = tk.Label(
             result_frame, text="", font=("Microsoft JhengHei UI", 14, "bold"),
@@ -198,6 +206,7 @@ class OperatorApp(tk.Tk):
     def show_success(self, result: dict) -> None:
         self.grade_label.configure(text=f"色段：{result['grade']}", fg=NEUTRAL_COLOUR)
         self.hint_label.configure(text=operator_hint(result) or "")
+        self.draw_scale(result)
 
     def show_failure(self) -> None:
         self.grade_label.configure(text="⚠ 無法辨識", fg=FAIL_COLOUR)
@@ -207,6 +216,48 @@ class OperatorApp(tk.Tk):
         # next to a stale successful preview from an earlier, different photo.
         self.preview_image = None
         self.preview_label.configure(image="", text="尚未選擇照片")
+        self.draw_scale(None)
+
+    def draw_scale(self, result: dict | None) -> None:
+        """Draw the same colour-block scale as the engineer screen, with a
+        marker showing where this sample's own colour difference falls
+        between the standard groups -- a quick visual "which interval",
+        without any ΔE number."""
+        canvas = self.scale_canvas
+        canvas.delete("all")
+        if not self.database:
+            return
+        records = sorted(self.database["references"], key=lambda item: item["value"])
+        if not records:
+            return
+        width = max(300, canvas.winfo_width())
+        left, right = 14, width - 14
+        top, cell_height = 16, 26
+        cell_width = (right - left) / len(records)
+
+        for index, record in enumerate(records):
+            x1 = left + index * cell_width
+            x2 = left + (index + 1) * cell_width
+            matched = bool(result and result["grade"] == record["label"])
+            for row, block in enumerate(record["blocks"]):
+                y1 = top + row * cell_height
+                y2 = y1 + cell_height
+                outline = "#ffffff" if matched else "#d8e0e5"
+                canvas.create_rectangle(x1, y1, x2, y2, fill=block["hex"], outline=outline, width=3 if matched else 1)
+            canvas.create_text(
+                (x1 + x2) / 2, top + cell_height * 2 + 12, text=record["label"],
+                fill="#50636f", font=("Microsoft JhengHei UI", 8),
+            )
+
+        if result:
+            scale = result["scale"]
+            first_center = left + cell_width / 2
+            last_center = right - cell_width / 2
+            marker_x = first_center + (float(scale["estimated_value"]) - 1.0) / 4.0 * (last_center - first_center)
+            canvas.create_polygon(
+                marker_x, top - 2, marker_x - 7, top - 13, marker_x + 7, top - 13,
+                fill="#d65a3a", outline="",
+            )
 
     def auto_save(self, path: Path, result: dict) -> None:
         try:
