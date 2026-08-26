@@ -42,3 +42,6 @@ venv/
 *.pptx
 *.pptm
 *.ppsx
+
+# Saved operator classification records (generated at runtime)
+test_records/
