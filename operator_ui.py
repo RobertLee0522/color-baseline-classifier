@@ -315,7 +315,9 @@ class OperatorApp(tk.Tk):
 
     def show_success(self, result: dict) -> None:
         self.grade_label.configure(text=f"色段：{result['grade']}", fg=NEUTRAL_COLOUR)
-        self.estimate_label.configure(text=f"換算約：{result['scale']['estimated_value']:.2f}")
+        self.estimate_label.configure(
+            text=f"換算約：{result['scale']['estimated_value']:.2f}　色差 ΔE00：{result['sample_delta_e']:.2f}"
+        )
         self.hint_label.configure(text=operator_hint(result) or "")
         self.draw_scale(result)
 
@@ -348,10 +350,21 @@ class OperatorApp(tk.Tk):
         top, cell_height = 16, 26
         cell_width = (right - left) / len(records)
 
+        # Highlight whichever cell the marker itself lands in, not the
+        # separately-computed "grade" label -- the two can disagree when the
+        # standards' own measured colour differences aren't perfectly
+        # monotonic (e.g. one reference photo reads a bit noisier than its
+        # neighbour), and a highlight that never matches its own marker
+        # position would look broken rather than merely surprising.
+        matched_index = None
+        if result:
+            estimated_value = float(result["scale"]["estimated_value"])
+            matched_index = min(max(round((estimated_value - 1.0) / 0.5), 0), len(records) - 1)
+
         for index, record in enumerate(records):
             x1 = left + index * cell_width
             x2 = left + (index + 1) * cell_width
-            matched = bool(result and result["grade"] == record["label"])
+            matched = index == matched_index
             for row, block in enumerate(record["blocks"]):
                 y1 = top + row * cell_height
                 y2 = y1 + cell_height
