@@ -22,6 +22,7 @@ import cv2
 from PIL import Image, ImageTk
 
 from color_classifier import (
+    IMAGE_SUFFIXES,
     classify_image,
     operator_hint,
     read_image,
@@ -93,6 +94,11 @@ class OperatorApp(tk.Tk):
         self.current_result: dict | None = None
         self.preview_image: ImageTk.PhotoImage | None = None
         self.roi_editor: SampleRoiEditor | None = None
+        # None = normal single-photo mode (auto-save). A list = batch mode:
+        # every photo in a chosen folder, worked through one at a time with a
+        # manual save-and-advance step instead of auto-save.
+        self.batch_files: list[Path] | None = None
+        self.batch_index: int = 0
         self.database: dict | None = None  # set below; declared first so an
         # early <Configure> (e.g. during create_layout's widget packing)
         # can safely call draw_scale() before load_database() has run.
@@ -122,6 +128,17 @@ class OperatorApp(tk.Tk):
             padding=(16, 10),
         )
         style.map("Adjust.TButton", foreground=[("disabled", "#9aa5ab")])
+        style.configure(
+            "SaveNext.TButton", font=("Microsoft JhengHei UI", 13, "bold"),
+            padding=(20, 12), background="#1f8a4c", foreground="white",
+        )
+        style.map(
+            "SaveNext.TButton",
+            background=[("active", "#166238"), ("disabled", "#c7d0d4")],
+            foreground=[("disabled", "#8a9399")],
+        )
+        style.configure("Skip.TButton", font=("Microsoft JhengHei UI", 11), padding=(16, 10))
+        style.map("Skip.TButton", foreground=[("disabled", "#9aa5ab")])
 
         tk.Label(
             self, text="色差檢測", font=("Microsoft JhengHei UI", 22, "bold"),
@@ -129,11 +146,26 @@ class OperatorApp(tk.Tk):
         ).pack(pady=(18, 4))
 
         button_row = tk.Frame(self, bg=PAGE_BG)
-        button_row.pack(pady=(2, 10))
+        button_row.pack(pady=(2, 4))
         ttk.Button(button_row, text="選擇照片", style="Choose.TButton", command=self.choose_image).pack(side="left", padx=6)
+        ttk.Button(button_row, text="選擇資料夾", style="Choose.TButton", command=self.choose_folder).pack(side="left", padx=6)
         self.adjust_button = ttk.Button(button_row, text="調整框位置", style="Adjust.TButton", command=self.open_roi_editor)
         self.adjust_button.pack(side="left", padx=6)
         self.adjust_button.state(["disabled"])
+
+        batch_row = tk.Frame(self, bg=PAGE_BG)
+        batch_row.pack(pady=(2, 10))
+        self.batch_progress_label = tk.Label(
+            batch_row, text="", font=("Microsoft JhengHei UI", 10, "bold"),
+            bg=PAGE_BG, fg=STATUS_COLOUR,
+        )
+        self.batch_progress_label.pack(side="left", padx=(0, 10))
+        self.save_next_button = ttk.Button(batch_row, text="儲存並下一張", style="SaveNext.TButton", command=self.save_and_next)
+        self.save_next_button.pack(side="left", padx=6)
+        self.save_next_button.state(["disabled"])
+        self.skip_button = ttk.Button(batch_row, text="跳過（不儲存）", style="Skip.TButton", command=self.skip_current)
+        self.skip_button.pack(side="left", padx=6)
+        self.skip_button.state(["disabled"])
 
         self.preview_label = tk.Label(self, text="尚未選擇照片", font=("Microsoft JhengHei UI", 12), fg="#60717d", bg=PAGE_BG)
         self.preview_label.pack(pady=(0, 6))
@@ -176,7 +208,54 @@ class OperatorApp(tk.Tk):
             filetypes=[("圖片", "*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff"), ("所有檔案", "*.*")],
         )
         if path:
+            self.exit_batch_mode()
             self.analyse(Path(path))
+
+    def choose_folder(self) -> None:
+        folder = filedialog.askdirectory(title="選擇樣品照片資料夾", initialdir=str(APP_DIR))
+        if not folder:
+            return
+        files = sorted(
+            path for path in Path(folder).iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+        )
+        if not files:
+            messagebox.showinfo("資料夾內沒有照片", "這個資料夾裡找不到可辨識的圖片檔。")
+            return
+        self.batch_files = files
+        self.batch_index = 0
+        self.advance_batch(step=False)
+
+    def exit_batch_mode(self) -> None:
+        self.batch_files = None
+        self.batch_index = 0
+        self.batch_progress_label.configure(text="")
+        self.save_next_button.state(["disabled"])
+        self.skip_button.state(["disabled"])
+
+    def advance_batch(self, step: bool = True) -> None:
+        """Move on to the next photo in the batch (or the first one, if step=False)."""
+        if self.batch_files is None:
+            return
+        if step:
+            self.batch_index += 1
+        if self.batch_index >= len(self.batch_files):
+            files_done = len(self.batch_files)
+            self.exit_batch_mode()
+            messagebox.showinfo("批次完成", f"這個資料夾的 {files_done} 張照片都處理完了。")
+            return
+        self.batch_progress_label.configure(text=f"第 {self.batch_index + 1} / {len(self.batch_files)} 張")
+        self.analyse(self.batch_files[self.batch_index])
+
+    def save_and_next(self) -> None:
+        if not (self.current_image_path and self.current_result):
+            return
+        if not self.auto_save(self.current_image_path, self.current_result):
+            return
+        self.advance_batch()
+
+    def skip_current(self) -> None:
+        self.advance_batch()
 
     def analyse(self, path: Path) -> None:
         if self.database is None:
@@ -184,6 +263,9 @@ class OperatorApp(tk.Tk):
             return
         self.current_image_path = path
         self.adjust_button.state(["!disabled"])
+        if self.batch_files is not None:
+            self.skip_button.state(["!disabled"])
+            self.save_next_button.state(["disabled"])
         try:
             # Any failure in this whole block -- classification itself, or
             # building/showing the preview -- reads as "can't grade this
@@ -195,7 +277,10 @@ class OperatorApp(tk.Tk):
             self.current_result = result
             self.show_preview(path, result)
             self.show_success(result)
-            self.auto_save(path, result)
+            if self.batch_files is None:
+                self.auto_save(path, result)
+            else:
+                self.save_next_button.state(["!disabled"])
         except Exception:
             logging.exception("Failed to analyse %s", path)
             self.current_result = None
@@ -267,15 +352,18 @@ class OperatorApp(tk.Tk):
                 fill="#d65a3a", outline="",
             )
 
-    def auto_save(self, path: Path, result: dict) -> None:
+    def auto_save(self, path: Path, result: dict) -> bool:
+        """Save one record; returns whether it succeeded (used by save_and_next() to
+        decide whether it's safe to advance to the next batch photo)."""
         try:
             folder = save_classification_record(path, result, DATABASE_PATH, "manual", TEST_RECORDS_DIR)
         except (OSError, ValueError):
             logging.exception("Failed to save classification record")
             self.status_label.configure(text="")
             messagebox.showerror("保存失敗", "無法保存本次結果，請聯絡工程人員。")
-            return
+            return False
         self.status_label.configure(text=f"已保存：{folder.name}")
+        return True
 
     def open_roi_editor(self) -> None:
         if self.current_image_path is None:
