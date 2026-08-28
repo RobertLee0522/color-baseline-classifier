@@ -191,7 +191,7 @@ class OperatorApp(tk.Tk):
         )
         self.estimate_label.pack(pady=(0, 6))
 
-        self.scale_canvas = tk.Canvas(result_frame, height=90, bg=PAGE_BG, highlightthickness=0)
+        self.scale_canvas = tk.Canvas(result_frame, height=112, bg=PAGE_BG, highlightthickness=0)
         self.scale_canvas.pack(fill="x", padx=10, pady=(0, 8))
         self.scale_canvas.bind("<Configure>", lambda _event: self.draw_scale(self.current_result))
 
@@ -373,6 +373,10 @@ class OperatorApp(tk.Tk):
             canvas.create_text(
                 (x1 + x2) / 2, top + cell_height * 2 + 12, text=record["label"],
                 fill="#50636f", font=("Microsoft JhengHei UI", 8),
+            )
+            canvas.create_text(
+                (x1 + x2) / 2, top + cell_height * 2 + 25, text=f"ΔE {record['pair_delta_e']:.2f}",
+                fill="#8a9399", font=("Consolas", 7),
             )
 
         if result:
