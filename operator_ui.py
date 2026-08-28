@@ -160,6 +160,9 @@ class OperatorApp(tk.Tk):
             bg=PAGE_BG, fg=STATUS_COLOUR,
         )
         self.batch_progress_label.pack(side="left", padx=(0, 10))
+        self.previous_button = ttk.Button(batch_row, text="上一張", style="Skip.TButton", command=self.go_to_previous_photo)
+        self.previous_button.pack(side="left", padx=6)
+        self.previous_button.state(["disabled"])
         self.save_next_button = ttk.Button(batch_row, text="儲存並下一張", style="SaveNext.TButton", command=self.save_and_next)
         self.save_next_button.pack(side="left", padx=6)
         self.save_next_button.state(["disabled"])
@@ -233,6 +236,7 @@ class OperatorApp(tk.Tk):
         self.batch_files = None
         self.batch_index = 0
         self.batch_progress_label.configure(text="")
+        self.previous_button.state(["disabled"])
         self.save_next_button.state(["disabled"])
         self.skip_button.state(["disabled"])
 
@@ -247,6 +251,16 @@ class OperatorApp(tk.Tk):
             self.exit_batch_mode()
             messagebox.showinfo("批次完成", f"這個資料夾的 {files_done} 張照片都處理完了。")
             return
+        self.batch_progress_label.configure(text=f"第 {self.batch_index + 1} / {len(self.batch_files)} 張")
+        self.analyse(self.batch_files[self.batch_index])
+
+    def go_to_previous_photo(self) -> None:
+        """Step back to re-check (and optionally re-save) an earlier photo in
+        the batch. Re-saving it afterwards creates a new, separate record --
+        it never overwrites the one already saved for that photo."""
+        if self.batch_files is None or self.batch_index <= 0:
+            return
+        self.batch_index -= 1
         self.batch_progress_label.configure(text=f"第 {self.batch_index + 1} / {len(self.batch_files)} 張")
         self.analyse(self.batch_files[self.batch_index])
 
@@ -269,6 +283,7 @@ class OperatorApp(tk.Tk):
         if self.batch_files is not None:
             self.skip_button.state(["!disabled"])
             self.save_next_button.state(["disabled"])
+            self.previous_button.state(["!disabled"] if self.batch_index > 0 else ["disabled"])
         try:
             # Any failure in this whole block -- classification itself, or
             # building/showing the preview -- reads as "can't grade this
