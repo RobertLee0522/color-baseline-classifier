@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from color_classifier import write_image
 from result_recorder import _unique_folder, save_classification_record
@@ -84,6 +85,22 @@ class SaveClassificationRecordTests(unittest.TestCase):
         folder = self._save()
         summary = (folder / "summary.txt").read_text(encoding="utf-8")
         self.assertIn("色段：1-2", summary)
+
+    def test_scale_image_is_saved_as_segment_png_when_given(self):
+        scale_image = Image.new("RGB", (20, 10), color=(10, 20, 30))
+        folder = save_classification_record(
+            self.image_path, self.result,
+            self.database_path, "manual", self.output_root,
+            scale_image=scale_image,
+        )
+        segment_path = folder / "segment.png"
+        self.assertTrue(segment_path.exists())
+        with Image.open(segment_path) as saved:
+            self.assertEqual(saved.size, (20, 10))
+
+    def test_no_segment_png_when_scale_image_omitted(self):
+        folder = self._save()
+        self.assertFalse((folder / "segment.png").exists())
 
     def test_repeated_save_does_not_overwrite(self):
         folder_one = self._save()

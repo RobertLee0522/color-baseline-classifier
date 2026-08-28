@@ -19,7 +19,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
-from PIL import Image, ImageTk
+from PIL import Image, ImageGrab, ImageTk
 
 from color_classifier import (
     IMAGE_SUFFIXES,
@@ -85,8 +85,8 @@ class OperatorApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("色差檢測")
-        self.geometry("900x700")
-        self.minsize(820, 640)
+        self.geometry("1000x920")
+        self.minsize(920, 840)
         self.configure(bg=PAGE_BG)
 
         self.sample_rois = load_roi_state()
@@ -166,6 +166,9 @@ class OperatorApp(tk.Tk):
         self.skip_button = ttk.Button(batch_row, text="跳過（不儲存）", style="Skip.TButton", command=self.skip_current)
         self.skip_button.pack(side="left", padx=6)
         self.skip_button.state(["disabled"])
+
+        self.preview_filename_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 11, "bold"), fg="#3f515d", bg=PAGE_BG)
+        self.preview_filename_label.pack(pady=(0, 2))
 
         self.preview_label = tk.Label(self, text="尚未選擇照片", font=("Microsoft JhengHei UI", 12), fg="#60717d", bg=PAGE_BG)
         self.preview_label.pack(pady=(0, 6))
@@ -290,9 +293,10 @@ class OperatorApp(tk.Tk):
         image = read_image(path)
         annotated = render_annotated_preview(image, result)
         preview = Image.fromarray(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
-        preview.thumbnail((360, 270), Image.Resampling.LANCZOS)
+        preview.thumbnail((560, 420), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
+        self.preview_filename_label.configure(text=path.name)
 
     def show_success(self, result: dict) -> None:
         self.grade_label.configure(text=f"色段：{result['grade']}", fg=NEUTRAL_COLOUR)
@@ -309,6 +313,7 @@ class OperatorApp(tk.Tk):
         # next to a stale successful preview from an earlier, different photo.
         self.preview_image = None
         self.preview_label.configure(image="", text="尚未選擇照片")
+        self.preview_filename_label.configure(text="")
         self.draw_scale(None)
 
     def draw_scale(self, result: dict | None) -> None:
@@ -352,11 +357,30 @@ class OperatorApp(tk.Tk):
                 fill="#d65a3a", outline="",
             )
 
+    def capture_scale_screenshot(self) -> Image.Image | None:
+        """Grab the on-screen 色段/換算約/scale-bar area exactly as shown, for
+        saving alongside the record. Returns None (never raises) if the grab
+        fails for any reason -- the rest of the save must not be blocked by
+        this best-effort extra."""
+        try:
+            self.update_idletasks()
+            x1 = self.grade_label.winfo_rootx()
+            y1 = self.grade_label.winfo_rooty()
+            x2 = self.scale_canvas.winfo_rootx() + self.scale_canvas.winfo_width()
+            y2 = self.scale_canvas.winfo_rooty() + self.scale_canvas.winfo_height()
+            return ImageGrab.grab(bbox=(x1, y1, x2, y2))
+        except Exception:
+            logging.exception("Failed to capture the colour-segment screenshot")
+            return None
+
     def auto_save(self, path: Path, result: dict) -> bool:
         """Save one record; returns whether it succeeded (used by save_and_next() to
         decide whether it's safe to advance to the next batch photo)."""
+        scale_image = self.capture_scale_screenshot()
         try:
-            folder = save_classification_record(path, result, DATABASE_PATH, "manual", TEST_RECORDS_DIR)
+            folder = save_classification_record(
+                path, result, DATABASE_PATH, "manual", TEST_RECORDS_DIR, scale_image=scale_image,
+            )
         except (OSError, ValueError):
             logging.exception("Failed to save classification record")
             self.status_label.configure(text="")

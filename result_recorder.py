@@ -8,6 +8,8 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
+from PIL import Image
+
 from color_classifier import read_image, render_annotated_preview, write_image
 
 
@@ -27,11 +29,17 @@ def save_classification_record(
     database_path: Path,
     roi_source: str,
     output_root: Path,
+    scale_image: Image.Image | None = None,
 ) -> Path:
     """Write one classification run to its own timestamped folder under output_root.
 
     Never overwrites an earlier run: if the timestamped name is already taken
     (two saves within the same second), a numeric suffix is added instead.
+
+    scale_image, if given, is a screenshot of the on-screen colour-segment
+    readout (grade text + scale bar) saved alongside the record as
+    segment.png. It's optional and best-effort -- the caller passes None
+    when it couldn't be captured, and the record is still written in full.
     """
     now = datetime.now()
     base_name = f"{image_path.stem}_{now.strftime('%Y%m%d_%H%M%S')}"
@@ -45,6 +53,9 @@ def save_classification_record(
         image = read_image(image_path)
         annotated = render_annotated_preview(image, result)
         write_image(folder / "annotated.png", annotated)
+
+        if scale_image is not None:
+            scale_image.save(folder / "segment.png")
 
         record = {
             "saved_at": now.isoformat(timespec="seconds"),
