@@ -30,6 +30,7 @@ color_database.json
 
 # Local convenience launcher (kept in the project but not versioned)
 start_color_ui.bat
+start_operator_ui.bat
 
 # Python runtime files
 __pycache__/
@@ -42,3 +43,10 @@ venv/
 *.pptx
 *.pptm
 *.ppsx
+
+# Saved operator classification records (generated at runtime)
+test_records/
+
+# Per-machine operator UI state and logs (generated at runtime)
+operator_roi_state.json
+operator_ui.log

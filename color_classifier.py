@@ -787,6 +787,33 @@ def save_band_preview(path: Path, image: np.ndarray, detection: dict) -> Path:
     return output
 
 
+def render_annotated_preview(image: np.ndarray, result: dict) -> np.ndarray:
+    """Draw the measured A/B blocks (and the standard S reference, if present) on a copy of the sample photo.
+
+    Shared by the engineer UI, the operator UI, and the result recorder so
+    every displayed or saved annotation comes from the same drawing code.
+    """
+    canvas = image.copy()
+    height, width = canvas.shape[:2]
+    colours = {"upper": (106, 184, 32), "lower": (39, 139, 229), "standard": (240, 123, 63)}
+    thickness = max(4, min(width, height) // 160)
+    standard_reference = result.get("band_comparison", {}).get("standard_reference")
+    blocks = list(result["blocks"])
+    if standard_reference:
+        blocks = blocks + [standard_reference["block"]]
+    for block in blocks:
+        x1, y1, x2, y2 = block["roi"]
+        colour = colours.get(block["position"], (106, 184, 32))
+        cv2.rectangle(
+            canvas,
+            (round(x1 * width), round(y1 * height)),
+            (round(x2 * width), round(y2 * height)),
+            colour,
+            thickness,
+        )
+    return canvas
+
+
 def detect_bands(args: argparse.Namespace) -> int:
     path = Path(args.image)
     image = read_image(path)
@@ -1002,6 +1029,13 @@ def classify_image(
         "nearest": [{**item, "gap": round(item["gap"], 3)} for item in candidates[:5]],
         "band_comparison": band_comparison,
     }
+
+
+def operator_hint(result: dict) -> str | None:
+    """One-line warning for the operator screen; None when the result is clean."""
+    if result["confidence"] == "low" or result["weak_boundary"] or result["out_of_range"]:
+        return "⚠ 建議重新拍攝確認"
+    return None
 
 
 def classify(args: argparse.Namespace) -> int:
