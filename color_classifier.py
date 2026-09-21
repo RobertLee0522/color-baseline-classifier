@@ -1038,6 +1038,23 @@ def operator_hint(result: dict) -> str | None:
     return None
 
 
+def standard_reference_text(result: dict) -> str:
+    """S－A / S－B lines for the operator screen; empty when no S region is set.
+
+    The S region only exists when a physical standard yarn was photographed
+    alongside the sample, so its absence is the normal case rather than an
+    error. Both numbers are ΔE00 on the same axis as the colour-segment
+    scale, so each one carries the segment position it lands on.
+    """
+    reference = (result.get("band_comparison") or {}).get("standard_reference")
+    if not reference:
+        return ""
+    return (
+        f"標準 S － A：ΔE00 {reference['upper_delta_e']:.2f}　{reference['upper_scale']['position_text']}\n"
+        f"標準 S － B：ΔE00 {reference['lower_delta_e']:.2f}　{reference['lower_scale']['position_text']}"
+    )
+
+
 def classify(args: argparse.Namespace) -> int:
     result = classify_image(Path(args.image), Path(args.database))
     if args.json:

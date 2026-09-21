@@ -27,6 +27,7 @@ from color_classifier import (
     operator_hint,
     read_image,
     render_annotated_preview,
+    standard_reference_text,
     validate_sample_band_rois,
 )
 from color_ui import DATABASE_PATH, load_or_build_database
@@ -85,8 +86,8 @@ class OperatorApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("色差檢測")
-        self.geometry("1000x920")
-        self.minsize(920, 840)
+        self.geometry("1000x980")
+        self.minsize(920, 920)
         self.configure(bg=PAGE_BG)
 
         self.sample_rois = load_roi_state()
@@ -191,7 +192,13 @@ class OperatorApp(tk.Tk):
         )
         self.estimate_label.pack(pady=(0, 6))
 
-        self.scale_canvas = tk.Canvas(result_frame, height=112, bg=PAGE_BG, highlightthickness=0)
+        self.reference_label = tk.Label(
+            result_frame, text="", font=("Microsoft JhengHei UI", 15, "bold"),
+            bg=PAGE_BG, fg="#1f5d7a", justify="center",
+        )
+        self.reference_label.pack(pady=(0, 8))
+
+        self.scale_canvas = tk.Canvas(result_frame, height=128, bg=PAGE_BG, highlightthickness=0)
         self.scale_canvas.pack(fill="x", padx=10, pady=(0, 8))
         self.scale_canvas.bind("<Configure>", lambda _event: self.draw_scale(self.current_result))
 
@@ -308,7 +315,7 @@ class OperatorApp(tk.Tk):
         image = read_image(path)
         annotated = render_annotated_preview(image, result)
         preview = Image.fromarray(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
-        preview.thumbnail((560, 420), Image.Resampling.LANCZOS)
+        preview.thumbnail((560, 360), Image.Resampling.LANCZOS)
         self.preview_image = ImageTk.PhotoImage(preview)
         self.preview_label.configure(image=self.preview_image, text="")
         self.preview_filename_label.configure(text=path.name)
@@ -318,12 +325,14 @@ class OperatorApp(tk.Tk):
         self.estimate_label.configure(
             text=f"換算約：{result['scale']['estimated_value']:.2f}　色差 ΔE00：{result['sample_delta_e']:.2f}"
         )
+        self.reference_label.configure(text=standard_reference_text(result))
         self.hint_label.configure(text=operator_hint(result) or "")
         self.draw_scale(result)
 
     def show_failure(self) -> None:
         self.grade_label.configure(text="⚠ 無法辨識", fg=FAIL_COLOUR)
         self.estimate_label.configure(text="")
+        self.reference_label.configure(text="")
         self.hint_label.configure(text="請確認拍照方式後重新拍攝，或按「調整框位置」確認框有沒有對到樣品")
         self.status_label.configure(text="")
         # Clear any previously shown thumbnail so a failed photo never appears
@@ -347,7 +356,9 @@ class OperatorApp(tk.Tk):
             return
         width = max(300, canvas.winfo_width())
         left, right = 14, width - 14
-        top, cell_height = 16, 26
+        # top leaves headroom above the blocks for the marker, which is sized
+        # to stay readable at arm's length on the factory floor.
+        top, cell_height = 30, 26
         cell_width = (right - left) / len(records)
 
         # Highlight whichever cell the marker itself lands in, not the
@@ -385,8 +396,8 @@ class OperatorApp(tk.Tk):
             last_center = right - cell_width / 2
             marker_x = first_center + (float(scale["estimated_value"]) - 1.0) / 4.0 * (last_center - first_center)
             canvas.create_polygon(
-                marker_x, top - 2, marker_x - 7, top - 13, marker_x + 7, top - 13,
-                fill="#d65a3a", outline="",
+                marker_x, top - 3, marker_x - 13, top - 26, marker_x + 13, top - 26,
+                fill="#d65a3a", outline="#8f2f16", width=2,
             )
 
     def capture_scale_screenshot(self) -> Image.Image | None:
