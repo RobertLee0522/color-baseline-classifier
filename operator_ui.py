@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -21,6 +22,13 @@ from tkinter import filedialog, messagebox, ttk
 import cv2
 from PIL import Image, ImageGrab, ImageTk
 
+from camera_source import (
+    AravisCamera,
+    CameraError,
+    load_camera_config,
+    render_live_frame,
+    save_capture,
+)
 from color_classifier import (
     IMAGE_SUFFIXES,
     classify_image,
@@ -28,6 +36,7 @@ from color_classifier import (
     read_image,
     render_annotated_preview,
     validate_sample_band_rois,
+    write_image,
 )
 from color_ui import DATABASE_PATH, load_or_build_database
 from result_recorder import save_classification_record
@@ -38,13 +47,25 @@ APP_DIR = Path(__file__).resolve().parent
 ROI_STATE_PATH = APP_DIR / "operator_roi_state.json"
 TEST_RECORDS_DIR = APP_DIR / "test_records"
 LOG_PATH = APP_DIR / "operator_ui.log"
+CAPTURES_DIR = APP_DIR / "captures"
+CAMERA_CONFIG_PATH = APP_DIR / "camera_config.json"
+# Single reusable still of the live view, handed to the box editor so it can
+# be dragged over a real frame before any photo has been taken.
+ROI_SETUP_PATH = CAPTURES_DIR / "_roi_setup.png"
+
+LIVE_INTERVAL_MS = 40
+LIVE_PREVIEW_SIZE = (560, 420)
+# No new frame for this long while live = the camera has stopped delivering.
+LIVE_STALE_SECONDS = 3.0
 
 NEUTRAL_COLOUR = "#123b55"
 FAIL_COLOUR = "#c23b2e"
 STATUS_COLOUR = "#5c6973"
+FILENAME_COLOUR = "#3f515d"
 PAGE_BG = "#f4f6f8"
 
 CANNOT_GRADE_MESSAGE = "目前無法辨識，請聯絡工程人員。"
+CAMERA_UNAVAILABLE_MESSAGE = "無法開啟相機，請確認相機已接上並通電，或聯絡工程人員。"
 
 # Starting point before the operator has ever adjusted the box. Expected to
 # need adjusting once for a given camera/rig setup; after that it is
@@ -99,10 +120,18 @@ class OperatorApp(tk.Tk):
         # manual save-and-advance step instead of auto-save.
         self.batch_files: list[Path] | None = None
         self.batch_index: int = 0
+        # Live camera: "off" (no camera open), "live" (preview running, waiting
+        # for the shutter) or "frozen" (camera still open, but the preview is
+        # showing the last capture's result).
+        self.camera: AravisCamera | None = None
+        self.camera_mode: str = "off"
+        self.last_shown_frame: int = -1
+        self.live_job: str | None = None
         self.database: dict | None = None  # set below; declared first so an
         # early <Configure> (e.g. during create_layout's widget packing)
         # can safely call draw_scale() before load_database() has run.
 
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.create_layout()
         self.database = self.load_database()
         self.after_idle(lambda: self.draw_scale(self.current_result))
@@ -149,6 +178,11 @@ class OperatorApp(tk.Tk):
         button_row.pack(pady=(2, 4))
         ttk.Button(button_row, text="選擇照片", style="Choose.TButton", command=self.choose_image).pack(side="left", padx=6)
         ttk.Button(button_row, text="選擇資料夾", style="Choose.TButton", command=self.choose_folder).pack(side="left", padx=6)
+        self.camera_button = ttk.Button(button_row, text="開啟相機", style="Choose.TButton", command=self.on_camera_button)
+        self.camera_button.pack(side="left", padx=6)
+        self.close_camera_button = ttk.Button(button_row, text="關閉相機", style="Adjust.TButton", command=self.close_camera)
+        self.close_camera_button.pack(side="left", padx=6)
+        self.close_camera_button.state(["disabled"])
         self.adjust_button = ttk.Button(button_row, text="調整框位置", style="Adjust.TButton", command=self.open_roi_editor)
         self.adjust_button.pack(side="left", padx=6)
         self.adjust_button.state(["disabled"])
@@ -170,7 +204,7 @@ class OperatorApp(tk.Tk):
         self.skip_button.pack(side="left", padx=6)
         self.skip_button.state(["disabled"])
 
-        self.preview_filename_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 11, "bold"), fg="#3f515d", bg=PAGE_BG)
+        self.preview_filename_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 11, "bold"), fg=FILENAME_COLOUR, bg=PAGE_BG)
         self.preview_filename_label.pack(pady=(0, 2))
 
         self.preview_label = tk.Label(self, text="尚未選擇照片", font=("Microsoft JhengHei UI", 12), fg="#60717d", bg=PAGE_BG)
@@ -215,6 +249,7 @@ class OperatorApp(tk.Tk):
         )
         if path:
             self.exit_batch_mode()
+            self.freeze_live_view()
             self.analyse(Path(path))
 
     def choose_folder(self) -> None:
@@ -228,6 +263,7 @@ class OperatorApp(tk.Tk):
         if not files:
             messagebox.showinfo("資料夾內沒有照片", "這個資料夾裡找不到可辨識的圖片檔。")
             return
+        self.freeze_live_view()
         self.batch_files = files
         self.batch_index = 0
         self.advance_batch(step=False)
@@ -273,6 +309,135 @@ class OperatorApp(tk.Tk):
 
     def skip_current(self) -> None:
         self.advance_batch()
+
+    # ---- live camera -------------------------------------------------
+
+    def on_camera_button(self) -> None:
+        if self.camera_mode == "off":
+            self.open_camera()
+        elif self.camera_mode == "live":
+            self.capture_and_analyse()
+        else:
+            self.resume_live()
+
+    def open_camera(self) -> None:
+        self.exit_batch_mode()
+        self.show_camera_note("相機啟動中…")
+        self.update_idletasks()
+        camera = AravisCamera(load_camera_config(CAMERA_CONFIG_PATH))
+        try:
+            camera.open()
+        except CameraError:
+            logging.exception("Failed to open the camera")
+            self.show_camera_note("")
+            messagebox.showerror("無法開啟相機", CAMERA_UNAVAILABLE_MESSAGE)
+            return
+        self.camera = camera
+        logging.info("Camera opened, streaming %s", camera.pixel_format)
+        self.resume_live()
+
+    def close_camera(self) -> None:
+        if self.live_job is not None:
+            self.after_cancel(self.live_job)
+            self.live_job = None
+        if self.camera is not None:
+            self.camera.close()
+            self.camera = None
+        self.set_camera_mode("off")
+        self.camera_button.state(["!disabled"])
+        self.clear_result_display()
+        self.preview_image = None
+        self.preview_label.configure(image="", text="尚未選擇照片")
+        self.show_camera_note("")
+
+    def set_camera_mode(self, mode: str) -> None:
+        self.camera_mode = mode
+        self.camera_button.configure(text={"off": "開啟相機", "live": "拍照並檢測", "frozen": "再拍一張"}[mode])
+        self.close_camera_button.state(["disabled"] if mode == "off" else ["!disabled"])
+        if mode == "live":
+            self.adjust_button.state(["!disabled"])
+        elif self.current_image_path is None:
+            self.adjust_button.state(["disabled"])
+
+    def resume_live(self) -> None:
+        """(Re)start the live preview, wiping the previous sample's result off the screen."""
+        self.current_image_path = None
+        self.clear_result_display()
+        self.show_camera_note("")
+        self.last_shown_frame = -1
+        self.set_camera_mode("live")
+        self.show_live_frame()
+
+    def freeze_live_view(self) -> None:
+        """Stop the preview from overwriting a result that is about to be shown."""
+        if self.camera_mode == "live":
+            if self.live_job is not None:
+                self.after_cancel(self.live_job)
+                self.live_job = None
+            self.set_camera_mode("frozen")
+            self.camera_button.state(["!disabled"])
+            self.show_camera_note("")
+
+    def show_live_frame(self) -> None:
+        """One tick of the preview loop: show the newest frame and re-arm itself."""
+        self.live_job = None
+        if self.camera_mode != "live" or self.camera is None:
+            return
+        try:
+            frame = self.camera.latest()
+            if frame is not None and frame.number != self.last_shown_frame:
+                self.last_shown_frame = frame.number
+                shown = render_live_frame(frame.image, self.sample_rois, LIVE_PREVIEW_SIZE)
+                self.preview_image = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)))
+                self.preview_label.configure(image=self.preview_image, text="")
+            if self.camera_is_delivering(frame):
+                self.show_camera_note("即時預覽中：放好樣品後按「拍照並檢測」")
+                self.camera_button.state(["!disabled"])
+            else:
+                self.show_camera_note("相機沒有影像，請確認相機連線", warning=True)
+                self.camera_button.state(["disabled"])
+        except Exception:
+            # A bad frame must never stop the preview loop for good.
+            logging.exception("Live preview tick failed")
+        self.live_job = self.after(LIVE_INTERVAL_MS, self.show_live_frame)
+
+    def show_camera_note(self, text: str, warning: bool = False) -> None:
+        """Live-view message, shown above the picture (the status line at the
+        bottom of the window is pushed off-screen once a photo is displayed).
+        The same label shows the file name afterwards, so the colour is reset
+        whenever something other than a live-view note takes it over."""
+        self.preview_filename_label.configure(text=text, fg=FAIL_COLOUR if warning else FILENAME_COLOUR)
+
+    @staticmethod
+    def camera_is_delivering(frame) -> bool:
+        return frame is not None and time.monotonic() - frame.received_at <= LIVE_STALE_SECONDS
+
+    def capture_and_analyse(self) -> None:
+        frame = self.camera.latest() if self.camera is not None else None
+        if frame is None or not self.camera_is_delivering(frame):
+            return
+        try:
+            path = save_capture(frame.image, CAPTURES_DIR)
+        except (OSError, ValueError):
+            logging.exception("Failed to save the captured frame")
+            messagebox.showerror("保存失敗", "無法保存本次拍攝，請聯絡工程人員。")
+            return
+        self.freeze_live_view()
+        self.analyse(path)
+
+    def clear_result_display(self) -> None:
+        self.current_result = None
+        self.grade_label.configure(text="—", fg=NEUTRAL_COLOUR)
+        self.estimate_label.configure(text="")
+        self.hint_label.configure(text="")
+        self.status_label.configure(text="")
+        self.draw_scale(None)
+
+    def on_close(self) -> None:
+        if self.camera is not None:
+            self.camera.close()
+            self.camera = None
+        self.destroy()
 
     def analyse(self, path: Path) -> None:
         if self.database is None:
@@ -422,18 +587,33 @@ class OperatorApp(tk.Tk):
         return True
 
     def open_roi_editor(self) -> None:
-        if self.current_image_path is None:
-            return
         if self.roi_editor is not None and self.roi_editor.winfo_exists():
             self.roi_editor.lift()
             self.roi_editor.focus_force()
             return
-        self.roi_editor = SampleRoiEditor(self, self.current_image_path, self.sample_rois, self.apply_rois)
+        if self.camera_mode == "live":
+            # Drag the boxes over a real frame; the preview keeps running
+            # behind the editor and picks up the new boxes as soon as they apply.
+            frame = self.camera.latest() if self.camera is not None else None
+            if frame is None:
+                return
+            try:
+                CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+                write_image(ROI_SETUP_PATH, frame.image)
+            except (OSError, ValueError):
+                logging.exception("Failed to save the frame for box setup")
+                return
+            image_path = ROI_SETUP_PATH
+        elif self.current_image_path is not None:
+            image_path = self.current_image_path
+        else:
+            return
+        self.roi_editor = SampleRoiEditor(self, image_path, self.sample_rois, self.apply_rois)
 
     def apply_rois(self, rois: dict[str, tuple[float, float, float, float]]) -> None:
         self.sample_rois = rois
         save_roi_state(rois)
-        if self.current_image_path is not None:
+        if self.camera_mode != "live" and self.current_image_path is not None:
             self.analyse(self.current_image_path)
 
 

@@ -120,3 +120,40 @@ python operator_ui.py
 - `summary.txt`：給工程師快速掃過的純文字摘要
 
 在 Windows 也可以直接雙擊 `start_operator_ui.bat` 一鍵開啟，環境檢查邏輯與 `start_color_ui.bat` 相同。
+
+## 即時相機（Aravis）：預覽後拍照檢測
+
+現場版可以直接接工業相機（GigE Vision／USB3 Vision），由 [Aravis](https://github.com/AravisProject/aravis) 驅動。流程是：
+
+1. 按 **「開啟相機」** → 畫面進入即時預覽，綠框（上）與橘框（下）就是之後會量測的位置，可以邊看邊擺樣品。
+2. 放好樣品，按 **「拍照並檢測」** → 取當下最新的一格，存成無損 PNG 到 `captures/`，再走和選照片完全一樣的辨識與自動保存（`test_records/`）。
+3. 看完結果，按 **「再拍一張」** 回到即時預覽，換下一個樣品。**「關閉相機」** 結束串流。
+
+預覽中按 **「調整框位置」** 會拿目前這一格給框選編輯器，套用後預覽的框立刻跟著更新。預覽中改按「選擇照片／選擇資料夾」會停止預覽、改為處理檔案。若相機超過 3 秒沒有新影像，畫面上方會出現紅字警告並停用拍照鈕，避免拍到舊畫面。
+
+辨識用的是**拍下來的完整解析度**那一格，預覽只是縮小後顯示，所以框的位置與預覽一致。
+
+### 在樹莓派／Linux 上安裝與啟動
+
+```bash
+git clone <本專案網址>
+cd <資料夾>
+bash setup_linux.sh        # 只需一次：安裝 Tk、Aravis（含 Python 綁定）、中文字型（需 sudo）
+bash start_operator_ui.sh  # 啟動；加 --check 只檢查環境
+```
+
+`start_operator_ui.sh` 會建立 `.venv`（帶 `--system-site-packages`，因為 Aravis 的 Python 綁定 `gi` 只能從 apt 安裝）、自動 `pip install -r requirements.txt`，沒有 Aravis 時只會警告，選照片／選資料夾模式仍可使用。若 apt 找不到 `gir1.2-aravis-0.8`，請依 Aravis 官方說明用 meson 編譯並開啟 introspection。先用 `arv-tool-0.8` 確認系統看得到相機，再開程式。
+
+### 相機設定（選用）
+
+預設完全不改相機參數。色彩判斷需要曝光與增益固定，所以建議複製 `camera_config.example.json` 為 `camera_config.json`（每台機器各自一份、不進版控）：
+
+| 欄位 | 說明 |
+| --- | --- |
+| `camera` | Aravis 裝置 ID（`arv-tool-0.8` 可列出）；`null` = 用找到的第一台 |
+| `pixel_format` | 例如 `"BayerRG8"`；`null` = 自動選相機提供的最佳彩色格式（RGB8、BGR8、Bayer 8 bit） |
+| `exposure_us` | 固定曝光時間（微秒），會關閉自動曝光；`null` = 不動 |
+| `gain` | 固定增益，會關閉自動增益；`null` = 不動 |
+| `frame_rate` | 幀率；`null` = 不動 |
+
+僅支援彩色相機；只提供 Mono 格式的相機無法做色差判斷，會顯示「無法開啟相機」。白平衡請在相機端固定。詳細原因會寫在 `operator_ui.log`。

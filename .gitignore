@@ -50,3 +50,7 @@ test_records/
 # Per-machine operator UI state and logs (generated at runtime)
 operator_roi_state.json
 operator_ui.log
+
+# Live camera captures and per-machine camera settings (generated / local)
+captures/
+camera_config.json
