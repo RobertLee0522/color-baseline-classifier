@@ -52,9 +52,20 @@ CONFIG_DEFAULTS: dict = {
     "exposure_us": None,   # fixed exposure in microseconds; None = leave as the camera has it
     "gain": None,          # fixed gain; None = leave as the camera has it
     "frame_rate": None,    # frames per second; None = leave as the camera has it
+    "balance_ratio": None,  # {"red": .., "green": .., "blue": ..}; None = leave as the camera has it
+    # What the 色溫 slider showed when the settings were saved. Informational:
+    # balance_ratio already includes it, it only lets the slider start there.
+    "colour_temperature_k": None,
 }
 
-ROI_COLOURS_BGR = {"upper": (106, 184, 32), "lower": (39, 139, 229)}
+BALANCE_CHANNELS = ("red", "green", "blue")
+_BALANCE_SELECTORS = {"red": "Red", "green": "Green", "blue": "Blue"}
+
+# The 色溫 slider's range and its neutral point (no change to the ratios).
+COLOUR_TEMPERATURE_RANGE = (2500, 10000)
+REFERENCE_COLOUR_TEMPERATURE = 6500
+
+ROI_COLOURS_BGR = {"upper": (106, 184, 32), "lower": (39, 139, 229), "standard": (240, 123, 63)}
 
 
 def _normalise_format(name: str) -> str:
@@ -117,13 +128,13 @@ def render_live_frame(
         shown = frame.copy()
     shown_height, shown_width = shown.shape[:2]
     for position, (x1, y1, x2, y2) in rois.items():
-        cv2.rectangle(
-            shown,
-            (round(x1 * shown_width), round(y1 * shown_height)),
-            (round(x2 * shown_width), round(y2 * shown_height)),
-            ROI_COLOURS_BGR.get(position, (255, 255, 255)),
-            2,
-        )
+        colour = ROI_COLOURS_BGR.get(position, (255, 255, 255))
+        left, top = round(x1 * shown_width), round(y1 * shown_height)
+        right, bottom = round(x2 * shown_width), round(y2 * shown_height)
+        cv2.rectangle(shown, (left, top), (right, bottom), colour, 2)
+        # Corner handles: the boxes can be dragged and resized on the preview.
+        for x, y in ((left, top), (right, top), (left, bottom), (right, bottom)):
+            cv2.rectangle(shown, (x - 4, y - 4), (x + 4, y + 4), colour, -1)
     return shown
 
 
@@ -138,6 +149,63 @@ def save_capture(frame: np.ndarray, directory: Path) -> Path:
         path = directory / f"{stem}_{suffix}.png"
     write_image(path, frame)
     return path
+
+
+def _planckian_rgb(kelvin: float) -> np.ndarray:
+    """Linear sRGB of a black body at this temperature, scaled so green is 1.
+
+    Uses the Kim et al. cubic fit of the Planckian locus (valid 1667-25000 K).
+    """
+    t = float(kelvin)
+    if t <= 4000:
+        x = -0.2661239e9 / t**3 - 0.2343589e6 / t**2 + 0.8776956e3 / t + 0.179910
+    else:
+        x = -3.0258469e9 / t**3 + 2.1070379e6 / t**2 + 0.2226347e3 / t + 0.240390
+    if t <= 2222:
+        y = -1.1063814 * x**3 - 1.34811020 * x**2 + 2.18555832 * x - 0.20219683
+    elif t <= 4000:
+        y = -0.9549476 * x**3 - 1.37418593 * x**2 + 2.09137015 * x - 0.16748867
+    else:
+        y = 3.0817580 * x**3 - 5.87338670 * x**2 + 3.75112997 * x - 0.37001483
+    xyz = np.array([x / y, 1.0, (1.0 - x - y) / y])
+    rgb = np.array([
+        [3.2406, -1.5372, -0.4986],
+        [-0.9689, 1.8758, 0.0415],
+        [0.0557, -0.2040, 1.0570],
+    ]) @ xyz
+    return rgb / rgb[1]
+
+
+def colour_temperature_multipliers(kelvin: float, reference: float = REFERENCE_COLOUR_TEMPERATURE) -> dict[str, float]:
+    """How much to scale each white-balance ratio to neutralise light of this temperature.
+
+    The camera has no colour-temperature setting of its own, so the slider is
+    translated into red/blue ratio changes relative to the reference
+    temperature. Set it to the lamp's temperature: a warm (low K) lamp gets
+    less red and more blue. Approximate -- the sensor's own response is not
+    modelled -- so it is a starting point, not a calibration.
+    """
+    light = _planckian_rgb(kelvin)
+    neutral = _planckian_rgb(reference)
+    return {channel: float(neutral[index] / light[index]) for index, channel in enumerate(BALANCE_CHANNELS)}
+
+
+def balance_for_temperature(base: dict[str, float], kelvin: float) -> dict[str, float]:
+    """The white-balance ratios for `base` (ratios at the reference temperature) shifted to `kelvin`."""
+    multipliers = colour_temperature_multipliers(kelvin)
+    return {channel: base[channel] * multipliers[channel] for channel in BALANCE_CHANNELS}
+
+
+def base_for_temperature(ratios: dict[str, float], kelvin: float) -> dict[str, float]:
+    """Inverse of balance_for_temperature: which reference-temperature ratios give `ratios` at `kelvin`."""
+    multipliers = colour_temperature_multipliers(kelvin)
+    return {channel: ratios[channel] / multipliers[channel] for channel in BALANCE_CHANNELS}
+
+
+def save_camera_config(path: Path, config: dict) -> None:
+    """Write the per-machine camera settings (only the known keys)."""
+    payload = {key: config.get(key, default) for key, default in CONFIG_DEFAULTS.items()}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def load_camera_config(path: Path) -> dict:
@@ -170,6 +238,7 @@ class AravisCamera:
         self.config = {**CONFIG_DEFAULTS, **(config or {})}
         self.pixel_format: str | None = None
         self._camera = None
+        self._aravis = None
         self._stream = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -189,6 +258,7 @@ class AravisCamera:
             ) from exc
 
         try:
+            self._aravis = Aravis
             self._camera = Aravis.Camera.new(self.config["camera"])
             self._configure(self._camera, Aravis)
             self._stream = self._camera.create_stream(None, None)
@@ -229,6 +299,93 @@ class AravisCamera:
             camera.set_gain(float(self.config["gain"]))
         if self.config["frame_rate"] is not None:
             camera.set_frame_rate(float(self.config["frame_rate"]))
+        if self.config["balance_ratio"] and self._balance_available(camera):
+            self._write_balance_ratios(camera, self.config["balance_ratio"])
+
+    # ---- live adjustment, called from the UI thread while streaming ----
+
+    def _require_camera(self):
+        if self._camera is None:
+            raise CameraError("The camera is not open")
+        return self._camera
+
+    @staticmethod
+    def _balance_available(camera) -> bool:
+        return camera.is_feature_available("BalanceRatio") and camera.is_feature_available("BalanceRatioSelector")
+
+    def _is_float_feature(self, camera, name: str) -> bool:
+        return isinstance(camera.get_device().get_feature(name), self._aravis.GcFloat)
+
+    def _write_balance_ratios(self, camera, ratios: dict) -> None:
+        if camera.is_feature_available("BalanceWhiteAuto"):
+            camera.set_string("BalanceWhiteAuto", "Off")
+        is_float = self._is_float_feature(camera, "BalanceRatio")
+        low, high = camera.get_float_bounds("BalanceRatio") if is_float else camera.get_integer_bounds("BalanceRatio")
+        for channel in BALANCE_CHANNELS:
+            if ratios.get(channel) is None:
+                continue
+            value = min(max(float(ratios[channel]), low), high)
+            camera.set_string("BalanceRatioSelector", _BALANCE_SELECTORS[channel])
+            if is_float:
+                camera.set_float("BalanceRatio", value)
+            else:
+                camera.set_integer("BalanceRatio", round(value))
+
+    def read_settings(self) -> dict:
+        """Current exposure, gain and white balance, with the ranges the camera allows."""
+        camera = self._require_camera()
+        settings = {
+            "exposure_us": camera.get_exposure_time(),
+            "exposure_bounds": tuple(camera.get_exposure_time_bounds()),
+            "exposure_auto_available": camera.is_exposure_auto_available(),
+            "gain": None,
+            "gain_bounds": None,
+            "balance_ratio": None,
+            "balance_bounds": None,
+            "balance_is_float": False,
+            "balance_auto_available": camera.is_feature_available("BalanceWhiteAuto"),
+        }
+        if camera.is_gain_available():
+            settings["gain"] = camera.get_gain()
+            settings["gain_bounds"] = tuple(camera.get_gain_bounds())
+        if self._balance_available(camera):
+            is_float = self._is_float_feature(camera, "BalanceRatio")
+            ratios = {}
+            for channel in BALANCE_CHANNELS:
+                camera.set_string("BalanceRatioSelector", _BALANCE_SELECTORS[channel])
+                ratios[channel] = camera.get_float("BalanceRatio") if is_float else camera.get_integer("BalanceRatio")
+            settings["balance_ratio"] = ratios
+            settings["balance_is_float"] = is_float
+            settings["balance_bounds"] = tuple(
+                camera.get_float_bounds("BalanceRatio") if is_float else camera.get_integer_bounds("BalanceRatio")
+            )
+        return settings
+
+    def set_exposure(self, exposure_us: float) -> None:
+        camera = self._require_camera()
+        camera.set_exposure_time_auto(self._aravis.Auto.OFF)
+        low, high = camera.get_exposure_time_bounds()
+        camera.set_exposure_time(min(max(float(exposure_us), low), high))
+
+    def set_gain(self, gain: float) -> None:
+        camera = self._require_camera()
+        camera.set_gain_auto(self._aravis.Auto.OFF)
+        low, high = camera.get_gain_bounds()
+        camera.set_gain(min(max(float(gain), low), high))
+
+    def set_balance_ratios(self, ratios: dict) -> None:
+        camera = self._require_camera()
+        if not self._balance_available(camera):
+            raise CameraError("This camera has no white-balance ratio control")
+        self._write_balance_ratios(camera, ratios)
+
+    def auto_exposure_once(self) -> None:
+        """Let the camera find an exposure once; it then holds it (reads back as Off when done)."""
+        self._require_camera().set_exposure_time_auto(self._aravis.Auto.ONCE)
+
+    def auto_white_balance_once(self) -> None:
+        """Let the camera balance white once on what it currently sees, then hold it."""
+        self._require_camera().set_string("BalanceWhiteAuto", "Once")
 
     @staticmethod
     def _available_pixel_formats(camera) -> list[str]:
@@ -273,5 +430,6 @@ class AravisCamera:
                 logging.exception("Failed to stop camera acquisition")
         self._stream = None
         self._camera = None
+        self._aravis = None
         with self._lock:
             self._frame = None

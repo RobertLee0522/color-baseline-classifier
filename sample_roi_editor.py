@@ -18,6 +18,65 @@ STANDARD_ROI_SIZE = 0.12
 STANDARD_ROI_MARGIN = 0.02
 COLOURS = {"upper": "#20c45a", "lower": "#f0a31a", "standard": "#3f7bf0"}
 NAMES = {"upper": "A", "lower": "B", "standard": "S"}
+HANDLE_HIT_RADIUS = 11
+
+
+def hit_test_rois(rois: dict, x: float, y: float, to_screen) -> tuple[str | None, str | None, str | None]:
+    """Which box (and corner) a click at screen (x, y) grabs: (position, "move"/"resize", corner)."""
+    for position in ("standard", "lower", "upper"):
+        if position not in rois:
+            continue
+        x1, y1, x2, y2 = to_screen(rois[position])
+        for name, (cx, cy) in {"nw": (x1, y1), "ne": (x2, y1), "sw": (x1, y2), "se": (x2, y2)}.items():
+            if abs(x - cx) <= HANDLE_HIT_RADIUS and abs(y - cy) <= HANDLE_HIT_RADIUS:
+                return position, "resize", name
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            return position, "move", None
+    return None, None, None
+
+
+def _rois_overlap(box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]) -> bool:
+    overlap_width = min(box_a[2], box_b[2]) - max(box_a[0], box_b[0])
+    overlap_height = min(box_a[3], box_b[3]) - max(box_a[1], box_b[1])
+    return overlap_width > 0 and overlap_height > 0
+
+
+def default_standard_roi(rois: dict) -> tuple[float, float, float, float]:
+    """Where a new S box goes: the first image corner clear of the A/B boxes."""
+    size, margin = STANDARD_ROI_SIZE, STANDARD_ROI_MARGIN
+    corners = [
+        (margin, margin, margin + size, margin + size),
+        (1 - margin - size, margin, 1 - margin, margin + size),
+        (margin, 1 - margin - size, margin + size, 1 - margin),
+        (1 - margin - size, 1 - margin - size, 1 - margin, 1 - margin),
+    ]
+    others = [rois["upper"], rois["lower"]]
+    for corner in corners:
+        if not any(_rois_overlap(corner, other) for other in others):
+            return corner
+    return corners[0]  # No free corner: placed anyway, user drags it clear.
+
+
+def drag_roi(
+    start: tuple[float, float, float, float], mode: str, corner: str | None, dx: float, dy: float,
+) -> tuple[float, float, float, float]:
+    """The box after dragging it (or one corner) by (dx, dy) image fractions, kept inside the image."""
+    x1, y1, x2, y2 = start
+    if mode == "move":
+        box_width, box_height = x2 - x1, y2 - y1
+        x1 = min(max(0.0, x1 + dx), 1.0 - box_width)
+        y1 = min(max(0.0, y1 + dy), 1.0 - box_height)
+        return (x1, y1, x1 + box_width, y1 + box_height)
+    corner = corner or ""
+    if "w" in corner:
+        x1 = min(max(0.0, x1 + dx), x2 - MIN_ROI_SIZE)
+    if "e" in corner:
+        x2 = max(min(1.0, x2 + dx), x1 + MIN_ROI_SIZE)
+    if "n" in corner:
+        y1 = min(max(0.0, y1 + dy), y2 - MIN_ROI_SIZE)
+    if "s" in corner:
+        y2 = max(min(1.0, y2 + dy), y1 + MIN_ROI_SIZE)
+    return (x1, y1, x2, y2)
 
 
 class SampleRoiEditor(tk.Toplevel):
@@ -121,16 +180,7 @@ class SampleRoiEditor(tk.Toplevel):
                 self.canvas.create_rectangle(x - 6, y - 6, x + 6, y + 6, fill=colour, outline="white", tags="roi")
 
     def hit_test(self, x: float, y: float) -> tuple[str | None, str | None, str | None]:
-        for position in ("standard", "lower", "upper"):
-            if position not in self.rois:
-                continue
-            x1, y1, x2, y2 = self.roi_to_canvas(self.rois[position])
-            for name, (cx, cy) in {"nw": (x1, y1), "ne": (x2, y1), "sw": (x1, y2), "se": (x2, y2)}.items():
-                if abs(x - cx) <= 11 and abs(y - cy) <= 11:
-                    return position, "resize", name
-            if x1 <= x <= x2 and y1 <= y <= y2:
-                return position, "move", None
-        return None, None, None
+        return hit_test_rois(self.rois, x, y, self.roi_to_canvas)
 
     def on_press(self, event: tk.Event) -> None:
         self.drag_position, self.drag_mode, self.drag_corner = self.hit_test(event.x, event.y)
@@ -144,24 +194,7 @@ class SampleRoiEditor(tk.Toplevel):
         width, height = self.image_display_size
         dx = (event.x - self.drag_start[0]) / width
         dy = (event.y - self.drag_start[1]) / height
-        x1, y1, x2, y2 = self.drag_start_roi
-        if self.drag_mode == "move":
-            box_width, box_height = x2 - x1, y2 - y1
-            x1 = min(max(0.0, x1 + dx), 1.0 - box_width)
-            y1 = min(max(0.0, y1 + dy), 1.0 - box_height)
-            updated = (x1, y1, x1 + box_width, y1 + box_height)
-        else:
-            corner = self.drag_corner or ""
-            if "w" in corner:
-                x1 = min(max(0.0, x1 + dx), x2 - MIN_ROI_SIZE)
-            if "e" in corner:
-                x2 = max(min(1.0, x2 + dx), x1 + MIN_ROI_SIZE)
-            if "n" in corner:
-                y1 = min(max(0.0, y1 + dy), y2 - MIN_ROI_SIZE)
-            if "s" in corner:
-                y2 = max(min(1.0, y2 + dy), y1 + MIN_ROI_SIZE)
-            updated = (x1, y1, x2, y2)
-        self.rois[self.drag_position] = updated
+        self.rois[self.drag_position] = drag_roi(self.drag_start_roi, self.drag_mode, self.drag_corner, dx, dy)
         self.draw_rois()
         self.update_coordinates()
 
@@ -189,25 +222,8 @@ class SampleRoiEditor(tk.Toplevel):
         self.draw_rois()
         self.update_coordinates()
 
-    @staticmethod
-    def _rois_overlap(box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]) -> bool:
-        overlap_width = min(box_a[2], box_b[2]) - max(box_a[0], box_b[0])
-        overlap_height = min(box_a[3], box_b[3]) - max(box_a[1], box_b[1])
-        return overlap_width > 0 and overlap_height > 0
-
     def pick_default_standard_roi(self) -> tuple[float, float, float, float]:
-        size, margin = STANDARD_ROI_SIZE, STANDARD_ROI_MARGIN
-        corners = [
-            (margin, margin, margin + size, margin + size),
-            (1 - margin - size, margin, 1 - margin, margin + size),
-            (margin, 1 - margin - size, margin + size, 1 - margin),
-            (1 - margin - size, 1 - margin - size, 1 - margin, 1 - margin),
-        ]
-        others = [self.rois["upper"], self.rois["lower"]]
-        for corner in corners:
-            if not any(self._rois_overlap(corner, other) for other in others):
-                return corner
-        return corners[0]  # No free corner: placed anyway, user drags it clear.
+        return default_standard_roi(self.rois)
 
     def toggle_standard_roi(self) -> None:
         if "standard" in self.rois:

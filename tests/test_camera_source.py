@@ -6,11 +6,16 @@ from pathlib import Path
 import numpy as np
 
 from camera_source import (
+    REFERENCE_COLOUR_TEMPERATURE,
     CameraError,
+    balance_for_temperature,
+    base_for_temperature,
     choose_pixel_format,
+    colour_temperature_multipliers,
     frame_to_bgr,
     load_camera_config,
     render_live_frame,
+    save_camera_config,
     save_capture,
 )
 from color_classifier import read_image
@@ -139,6 +144,50 @@ class LoadCameraConfigTests(unittest.TestCase):
             path.write_text("{not json", encoding="utf-8")
             config = load_camera_config(path)
         self.assertIsNone(config["camera"])
+
+
+    def test_save_round_trips_and_keeps_only_known_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "camera_config.json"
+            save_camera_config(path, {
+                "exposure_us": 12000.0, "gain": 1.5, "bogus": 1,
+                "balance_ratio": {"red": 1500, "green": 1024, "blue": 1900}, "colour_temperature_k": 4000,
+            })
+            config = load_camera_config(path)
+            self.assertNotIn("bogus", json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual(config["exposure_us"], 12000.0)
+        self.assertEqual(config["balance_ratio"], {"red": 1500, "green": 1024, "blue": 1900})
+        self.assertEqual(config["colour_temperature_k"], 4000)
+        self.assertIsNone(config["camera"])
+
+
+class ColourTemperatureTests(unittest.TestCase):
+    BASE = {"red": 1000.0, "green": 1000.0, "blue": 1000.0}
+
+    def test_reference_temperature_changes_nothing(self):
+        for channel, multiplier in colour_temperature_multipliers(REFERENCE_COLOUR_TEMPERATURE).items():
+            self.assertAlmostEqual(multiplier, 1.0, places=6, msg=channel)
+
+    def test_warm_light_gets_less_red_and_more_blue(self):
+        ratios = balance_for_temperature(self.BASE, 3000)
+        self.assertLess(ratios["red"], 1000)
+        self.assertGreater(ratios["blue"], 1000)
+        self.assertAlmostEqual(ratios["green"], 1000)
+
+    def test_cool_light_gets_more_red_and_less_blue(self):
+        ratios = balance_for_temperature(self.BASE, 9000)
+        self.assertGreater(ratios["red"], 1000)
+        self.assertLess(ratios["blue"], 1000)
+
+    def test_effect_grows_steadily_with_distance_from_reference(self):
+        reds = [balance_for_temperature(self.BASE, k)["red"] for k in range(2500, 10001, 500)]
+        self.assertEqual(reds, sorted(reds))
+
+    def test_base_for_temperature_inverts_the_shift(self):
+        shifted = balance_for_temperature({"red": 1758, "green": 1024, "blue": 1400}, 4200)
+        base = base_for_temperature(shifted, 4200)
+        self.assertAlmostEqual(base["red"], 1758)
+        self.assertAlmostEqual(base["blue"], 1400)
 
 
 if __name__ == "__main__":

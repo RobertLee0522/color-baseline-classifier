@@ -3,5 +3,7 @@
   "pixel_format": null,
   "exposure_us": 8000,
   "gain": 0,
-  "frame_rate": null
+  "frame_rate": null,
+  "balance_ratio": null,
+  "colour_temperature_k": null
 }

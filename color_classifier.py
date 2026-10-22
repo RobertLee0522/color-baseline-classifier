@@ -710,6 +710,29 @@ def sample_band_comparison(
     }
 
 
+def standard_box_grade_gaps(standard_reference: dict, references: list[dict]) -> list[dict]:
+    """How far S-A and S-B sit from every grade's own ΔE00, one row per grade (lowest grade first).
+
+    A gap is the measured S-A (or S-B) ΔE00 minus that grade's standard pair
+    ΔE00: 0 means S differs from that region exactly as much as that grade's
+    two blocks differ; positive means a bigger difference than the grade.
+    """
+    rows = [
+        {
+            "label": reference["label"],
+            "standard_delta_e": float(reference["pair_delta_e"]),
+            "a_gap": float(standard_reference["upper_delta_e"]) - float(reference["pair_delta_e"]),
+            "b_gap": float(standard_reference["lower_delta_e"]) - float(reference["pair_delta_e"]),
+        }
+        for reference in sorted(references, key=lambda item: item["value"])
+    ]
+    for key in ("a_gap", "b_gap"):
+        closest = min(rows, key=lambda row: abs(row[key]))
+        for row in rows:
+            row[f"{key}_closest"] = row is closest
+    return rows
+
+
 def make_record(
     path: Path,
     sample_roi: tuple[float, float, float, float],
@@ -942,8 +965,19 @@ def classify_image(
     database = json.loads(database_path.read_text(encoding="utf-8"))
     if database.get("schema_version") != 3:
         raise ValueError("Colour database is outdated; rebuild it from goldenbaseline")
+    return classify_frame(read_image(image_path), database, sample_band_rois, str(image_path))
+
+
+def classify_frame(
+    image: np.ndarray,
+    database: dict,
+    sample_band_rois: dict[str, list[float] | tuple[float, ...]] | None = None,
+    image_name: str = "",
+) -> dict:
+    """classify_image() on an image already in memory (e.g. a live camera frame) and a loaded database."""
+    if database.get("schema_version") != 3:
+        raise ValueError("Colour database is outdated; rebuild it from goldenbaseline")
     roi = tuple(database["roi"])
-    image = read_image(image_path)
     if sample_band_rois:
         rois = validate_sample_band_rois(sample_band_rois)
         split_score = 1.0
@@ -1003,7 +1037,7 @@ def classify_image(
         confidence = "high" if separation >= 1.0 else "medium" if separation >= 0.35 else "low"
 
     return {
-        "image": str(image_path),
+        "image": image_name,
         "grade": best["label"],
         "sample_delta_e": round(sample_delta_e, 3),
         "standard_delta_e": round(best["standard_delta_e"], 3),

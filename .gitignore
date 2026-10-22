@@ -54,3 +54,8 @@ operator_ui.log
 # Live camera captures and per-machine camera settings (generated / local)
 captures/
 camera_config.json
+
+# On-site standard calibration (per machine; never replaces goldenbaseline/)
+site_baseline/
+site_color_database.json
+site_calibration.json

@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Engineer-facing window for tuning exposure, gain and white balance live.
+
+Every change is sent to the camera straight away (after a short debounce) so
+its effect shows in the operator UI's live preview. Nothing is written to
+camera_config.json until 儲存設定 is pressed; the saved values are then
+applied every time the camera is opened.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+from camera_source import (
+    BALANCE_CHANNELS,
+    COLOUR_TEMPERATURE_RANGE,
+    REFERENCE_COLOUR_TEMPERATURE,
+    AravisCamera,
+    balance_for_temperature,
+    base_for_temperature,
+    load_camera_config,
+    save_camera_config,
+)
+
+
+EXPOSURE_SLIDER_STEPS = 1000
+APPLY_DELAY_MS = 150
+# The camera's one-shot auto modes need a few frames to settle.
+AUTO_REFRESH_DELAYS_MS = (800, 2000, 3500)
+
+PAGE_BG = "#f4f6f8"
+HEADER_BG = "#123b55"
+ERROR_COLOUR = "#c23b2e"
+NOTE_COLOUR = "#657681"
+CHANNEL_NAMES = {"red": "紅 R", "green": "綠 G", "blue": "藍 B"}
+CHANNEL_COLOURS = {"red": "#b8322a", "green": "#2a7f3f", "blue": "#2a55b8"}
+
+
+def exposure_from_position(position: float, bounds: tuple[float, float]) -> float:
+    """Slider position (0..EXPOSURE_SLIDER_STEPS) to exposure in µs, on a log scale.
+
+    The usable range spans several decades (e.g. 14 µs to 1 s), so a linear
+    slider would put everything below 10 ms in its first pixel.
+    """
+    low, high = max(bounds[0], 1e-3), bounds[1]
+    fraction = min(max(position / EXPOSURE_SLIDER_STEPS, 0.0), 1.0)
+    return low * (high / low) ** fraction
+
+
+def position_from_exposure(exposure_us: float, bounds: tuple[float, float]) -> float:
+    low, high = max(bounds[0], 1e-3), bounds[1]
+    value = min(max(exposure_us, low), high)
+    return EXPOSURE_SLIDER_STEPS * math.log(value / low) / math.log(high / low)
+
+
+class CameraSettingsDialog(tk.Toplevel):
+    def __init__(self, master: tk.Misc, camera: AravisCamera, config_path: Path) -> None:
+        super().__init__(master)
+        self.camera = camera
+        self.config_path = config_path
+        self.pending: dict[str, object] = {}
+        self.apply_job: str | None = None
+        self.refresh_jobs: list[str] = []
+        # Set while widgets are moved from code. Tk may still run a slider's
+        # callback later (on redraw), so each callback also ignores a value
+        # that matches what is already set.
+        self.updating = False
+        self.dirty = False
+
+        self.settings = camera.read_settings()
+        saved_kelvin = load_camera_config(config_path).get("colour_temperature_k")
+        self.kelvin = float(saved_kelvin) if saved_kelvin else float(REFERENCE_COLOUR_TEMPERATURE)
+        self.ratios = dict(self.settings["balance_ratio"]) if self.settings["balance_ratio"] else None
+        self.balance_base = base_for_temperature(self.ratios, self.kelvin) if self.ratios else None
+        self.initial = {
+            "exposure_us": self.settings["exposure_us"],
+            "gain": self.settings["gain"],
+            "balance_ratio": dict(self.ratios) if self.ratios else None,
+            "kelvin": self.kelvin,
+        }
+
+        self.title("相機參數設定")
+        self.geometry("620x650")
+        self.minsize(560, 620)
+        self.configure(bg=PAGE_BG)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.create_layout()
+        self.show_values()
+
+    # ---- layout ------------------------------------------------------
+
+    def create_layout(self) -> None:
+        header = tk.Frame(self, bg=HEADER_BG)
+        header.pack(fill="x")
+        tk.Label(header, text="相機參數設定", font=("Microsoft JhengHei UI", 18, "bold"), bg=HEADER_BG, fg="white").pack(anchor="w", padx=22, pady=(10, 0))
+        tk.Label(
+            header, text="調整會立即套用到預覽畫面；按「儲存設定」後，下次開啟相機也會使用。\n調好之後請固定不要再改，否則量到的色差無法互相比較。",
+            font=("Microsoft JhengHei UI", 9), bg=HEADER_BG, fg="#d9eaf2", justify="left",
+        ).pack(anchor="w", padx=24, pady=(2, 10))
+
+        body = tk.Frame(self, bg=PAGE_BG)
+        body.pack(fill="both", expand=True, padx=18, pady=10)
+        body.columnconfigure(1, weight=1)
+        row = 0
+
+        # Exposure
+        row = self.section(body, row, "曝光")
+        tk.Label(body, text="曝光時間 (µs)", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG).grid(row=row, column=0, sticky="w")
+        self.exposure_scale = tk.Scale(
+            body, from_=0, to=EXPOSURE_SLIDER_STEPS, orient="horizontal", showvalue=False,
+            command=self.on_exposure_slider, bg=PAGE_BG, highlightthickness=0,
+        )
+        self.exposure_scale.grid(row=row, column=1, sticky="ew", padx=8)
+        self.exposure_var = tk.StringVar()
+        exposure_entry = ttk.Entry(body, textvariable=self.exposure_var, width=10, justify="right")
+        exposure_entry.grid(row=row, column=2, sticky="e")
+        exposure_entry.bind("<Return>", self.on_exposure_entry)
+        exposure_entry.bind("<FocusOut>", self.on_exposure_entry)
+        row += 1
+        self.auto_exposure_button = ttk.Button(body, text="自動曝光一次", command=self.on_auto_exposure)
+        self.auto_exposure_button.grid(row=row, column=1, sticky="w", padx=8, pady=(2, 0))
+        if not self.settings["exposure_auto_available"]:
+            self.auto_exposure_button.state(["disabled"])
+        row += 1
+
+        # Gain
+        row = self.section(body, row, "增益")
+        tk.Label(body, text="增益", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG).grid(row=row, column=0, sticky="w")
+        self.gain_scale = None
+        self.gain_value_label = tk.Label(body, text="", font=("Consolas", 10), bg=PAGE_BG, width=10, anchor="e")
+        self.gain_value_label.grid(row=row, column=2, sticky="e")
+        if self.settings["gain_bounds"] is not None:
+            low, high = self.settings["gain_bounds"]
+            self.gain_scale = tk.Scale(
+                body, from_=low, to=high, resolution=max((high - low) / 1000, 0.001), orient="horizontal",
+                showvalue=False, command=self.on_gain_slider, bg=PAGE_BG, highlightthickness=0,
+            )
+            self.gain_scale.grid(row=row, column=1, sticky="ew", padx=8)
+        else:
+            tk.Label(body, text="此相機不支援", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR).grid(row=row, column=1, sticky="w", padx=8)
+        row += 1
+
+        # White balance
+        row = self.section(body, row, "白平衡 / 色溫")
+        self.kelvin_scale = None
+        self.balance_scales: dict[str, tk.Scale] = {}
+        self.balance_labels: dict[str, tk.Label] = {}
+        if self.ratios is None:
+            tk.Label(body, text="此相機不支援白平衡調整", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR).grid(row=row, column=0, columnspan=3, sticky="w")
+            row += 1
+        else:
+            tk.Label(body, text="色溫 (K)", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG).grid(row=row, column=0, sticky="w")
+            self.kelvin_scale = tk.Scale(
+                body, from_=COLOUR_TEMPERATURE_RANGE[0], to=COLOUR_TEMPERATURE_RANGE[1], resolution=100,
+                orient="horizontal", showvalue=False, command=self.on_kelvin_slider, bg=PAGE_BG, highlightthickness=0,
+            )
+            self.kelvin_scale.grid(row=row, column=1, sticky="ew", padx=8)
+            self.kelvin_label = tk.Label(body, text="", font=("Consolas", 10), bg=PAGE_BG, width=10, anchor="e")
+            self.kelvin_label.grid(row=row, column=2, sticky="e")
+            row += 1
+            tk.Label(
+                body, text="設成照明燈的色溫（暖白燈約 3000K、白光燈約 5000～6500K）。\n此相機沒有原生色溫設定，這裡換算成紅／藍比例，是近似值。",
+                font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR, justify="left",
+            ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 6))
+            row += 1
+            low, high = self.settings["balance_bounds"]
+            resolution = 0.001 if self.settings["balance_is_float"] else 1
+            for channel in BALANCE_CHANNELS:
+                tk.Label(body, text=CHANNEL_NAMES[channel], font=("Microsoft JhengHei UI", 10, "bold"), bg=PAGE_BG, fg=CHANNEL_COLOURS[channel]).grid(row=row, column=0, sticky="w")
+                scale = tk.Scale(
+                    body, from_=low, to=high, resolution=resolution, orient="horizontal", showvalue=False,
+                    command=lambda _value, channel=channel: self.on_balance_slider(channel),
+                    bg=PAGE_BG, highlightthickness=0, troughcolor="#dde3e7",
+                )
+                scale.grid(row=row, column=1, sticky="ew", padx=8)
+                self.balance_scales[channel] = scale
+                label = tk.Label(body, text="", font=("Consolas", 10), bg=PAGE_BG, width=10, anchor="e")
+                label.grid(row=row, column=2, sticky="e")
+                self.balance_labels[channel] = label
+                row += 1
+            self.auto_balance_button = ttk.Button(body, text="自動白平衡一次", command=self.on_auto_white_balance)
+            self.auto_balance_button.grid(row=row, column=1, sticky="w", padx=8, pady=(2, 0))
+            if not self.settings["balance_auto_available"]:
+                self.auto_balance_button.state(["disabled"])
+            row += 1
+            tk.Label(
+                body, text="自動白平衡前，先在畫面中放白色或灰色卡。",
+                font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR,
+            ).grid(row=row, column=1, sticky="w", padx=8)
+            row += 1
+
+        self.status_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR)
+        self.status_label.pack(pady=(0, 4))
+
+        buttons = tk.Frame(self, bg=PAGE_BG)
+        buttons.pack(fill="x", padx=18, pady=(0, 16))
+        ttk.Button(buttons, text="關閉", command=self.on_close).pack(side="right", padx=4)
+        ttk.Button(buttons, text="儲存設定", command=self.save).pack(side="right", padx=4)
+        ttk.Button(buttons, text="還原", command=self.revert).pack(side="left", padx=4)
+
+    @staticmethod
+    def section(body: tk.Frame, row: int, title: str) -> int:
+        tk.Label(body, text=title, font=("Microsoft JhengHei UI", 12, "bold"), bg=PAGE_BG, fg=HEADER_BG).grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(12, 2),
+        )
+        return row + 1
+
+    # ---- showing values ----------------------------------------------
+
+    def show_values(self) -> None:
+        """Move every widget to self.settings / self.ratios / self.kelvin without re-sending them."""
+        self.updating = True
+        try:
+            bounds = self.settings["exposure_bounds"]
+            self.exposure_scale.set(round(position_from_exposure(self.settings["exposure_us"], bounds)))
+            self.exposure_var.set(f"{self.settings['exposure_us']:.0f}")
+            if self.gain_scale is not None and self.settings["gain"] is not None:
+                self.gain_scale.set(self.settings["gain"])
+                self.gain_value_label.configure(text=f"{self.settings['gain']:.2f}")
+            if self.kelvin_scale is not None:
+                self.kelvin_scale.set(self.kelvin)
+                self.kelvin_label.configure(text=f"{self.kelvin:.0f} K")
+                self.show_ratios()
+        finally:
+            self.updating = False
+
+    def show_ratios(self) -> None:
+        for channel, scale in self.balance_scales.items():
+            scale.set(self.ratios[channel])
+            text = f"{self.ratios[channel]:.3f}" if self.settings["balance_is_float"] else f"{round(self.ratios[channel])}"
+            self.balance_labels[channel].configure(text=text)
+
+    def show_status(self, text: str, error: bool = False) -> None:
+        self.status_label.configure(text=text, fg=ERROR_COLOUR if error else NOTE_COLOUR)
+
+    # ---- widget callbacks --------------------------------------------
+
+    def on_exposure_slider(self, value: str) -> None:
+        bounds = self.settings["exposure_bounds"]
+        if self.updating or round(float(value)) == round(position_from_exposure(self.settings["exposure_us"], bounds)):
+            return
+        exposure = exposure_from_position(float(value), bounds)
+        self.settings["exposure_us"] = exposure
+        self.exposure_var.set(f"{exposure:.0f}")
+        self.queue("exposure_us", exposure)
+
+    def on_exposure_entry(self, _event=None) -> None:
+        try:
+            exposure = float(self.exposure_var.get())
+        except ValueError:
+            self.exposure_var.set(f"{self.settings['exposure_us']:.0f}")
+            return
+        low, high = self.settings["exposure_bounds"]
+        exposure = min(max(exposure, low), high)
+        if abs(exposure - self.settings["exposure_us"]) < 0.5:
+            return
+        self.settings["exposure_us"] = exposure
+        self.show_values()
+        self.queue("exposure_us", exposure)
+
+    def on_gain_slider(self, value: str) -> None:
+        gain = float(value)
+        if self.updating or abs(gain - self.settings["gain"]) <= float(self.gain_scale.cget("resolution")) / 2:
+            return
+        self.settings["gain"] = gain
+        self.gain_value_label.configure(text=f"{gain:.2f}")
+        self.queue("gain", gain)
+
+    def on_kelvin_slider(self, value: str) -> None:
+        if self.updating or float(value) == self.kelvin:
+            return
+        self.kelvin = float(value)
+        self.kelvin_label.configure(text=f"{self.kelvin:.0f} K")
+        low, high = self.settings["balance_bounds"]
+        shifted = balance_for_temperature(self.balance_base, self.kelvin)
+        self.ratios = {channel: min(max(ratio, low), high) for channel, ratio in shifted.items()}
+        self.updating = True
+        try:
+            self.show_ratios()
+        finally:
+            self.updating = False
+        self.queue("balance_ratio", dict(self.ratios))
+
+    def on_balance_slider(self, channel: str) -> None:
+        value = float(self.balance_scales[channel].get())
+        if self.updating or abs(value - self.ratios[channel]) <= float(self.balance_scales[channel].cget("resolution")) / 2:
+            return
+        self.ratios[channel] = value
+        # Keep the 色溫 slider where it is: fold the manual change into the base instead.
+        self.balance_base = base_for_temperature(self.ratios, self.kelvin)
+        text = f"{self.ratios[channel]:.3f}" if self.settings["balance_is_float"] else f"{round(self.ratios[channel])}"
+        self.balance_labels[channel].configure(text=text)
+        self.queue("balance_ratio", dict(self.ratios))
+
+    def on_auto_exposure(self) -> None:
+        self.flush()
+        if self.call(self.camera.auto_exposure_once):
+            self.dirty = True
+            self.start_auto_refresh("自動曝光中…", self.auto_exposure_button)
+
+    def on_auto_white_balance(self) -> None:
+        self.flush()
+        if self.call(self.camera.auto_white_balance_once):
+            self.dirty = True
+            # The camera's result is a neutral balance, i.e. the reference temperature.
+            self.kelvin = float(REFERENCE_COLOUR_TEMPERATURE)
+            self.start_auto_refresh("自動白平衡中…", self.auto_balance_button)
+
+    # ---- talking to the camera ---------------------------------------
+
+    def queue(self, key: str, value) -> None:
+        """Send a change after a short pause, so dragging a slider doesn't flood the camera."""
+        self.pending[key] = value
+        self.dirty = True
+        if self.apply_job is not None:
+            self.after_cancel(self.apply_job)
+        self.apply_job = self.after(APPLY_DELAY_MS, self.flush)
+
+    def flush(self) -> None:
+        if self.apply_job is not None:
+            self.after_cancel(self.apply_job)
+            self.apply_job = None
+        pending, self.pending = self.pending, {}
+        setters = {
+            "exposure_us": self.camera.set_exposure,
+            "gain": self.camera.set_gain,
+            "balance_ratio": self.camera.set_balance_ratios,
+        }
+        ok = all([self.call(setters[key], value) for key, value in pending.items()])
+        if pending and ok:
+            self.show_status("")
+
+    def call(self, function, *args) -> bool:
+        try:
+            function(*args)
+            return True
+        except Exception:
+            logging.exception("Camera setting failed: %s", getattr(function, "__name__", function))
+            self.show_status("無法套用設定，詳見 operator_ui.log", error=True)
+            return False
+
+    def start_auto_refresh(self, message: str, button: ttk.Button) -> None:
+        self.show_status(message)
+        button.state(["disabled"])
+        for job in self.refresh_jobs:
+            self.after_cancel(job)
+        self.refresh_jobs = [self.after(delay, self.refresh_from_camera) for delay in AUTO_REFRESH_DELAYS_MS]
+        self.refresh_jobs.append(self.after(AUTO_REFRESH_DELAYS_MS[-1] + 50, lambda: self.finish_auto_refresh(button)))
+
+    def finish_auto_refresh(self, button: ttk.Button) -> None:
+        self.refresh_jobs = []
+        button.state(["!disabled"])
+        self.show_status("自動調整完成，數值已更新")
+
+    def refresh_from_camera(self) -> None:
+        try:
+            fresh = self.camera.read_settings()
+        except Exception:
+            logging.exception("Failed to read camera settings")
+            self.show_status("無法讀取相機設定，詳見 operator_ui.log", error=True)
+            return
+        self.settings.update(fresh)
+        if fresh["balance_ratio"]:
+            self.ratios = dict(fresh["balance_ratio"])
+            self.balance_base = base_for_temperature(self.ratios, self.kelvin)
+        self.show_values()
+
+    def revert(self) -> None:
+        """Put the camera back to how it was when this window opened."""
+        self.pending = {}
+        self.settings["exposure_us"] = self.initial["exposure_us"]
+        self.pending["exposure_us"] = self.initial["exposure_us"]
+        if self.initial["gain"] is not None:
+            self.settings["gain"] = self.initial["gain"]
+            self.pending["gain"] = self.initial["gain"]
+        if self.initial["balance_ratio"] is not None:
+            self.ratios = dict(self.initial["balance_ratio"])
+            self.kelvin = self.initial["kelvin"]
+            self.balance_base = base_for_temperature(self.ratios, self.kelvin)
+            self.pending["balance_ratio"] = dict(self.ratios)
+        self.flush()
+        self.show_values()
+        self.dirty = False
+        self.show_status("已還原為開啟視窗時的設定")
+
+    def save(self) -> bool:
+        self.flush()
+        # Read back what the camera actually holds (it may have clamped or
+        # rounded a value, or an auto mode may have just settled).
+        self.refresh_from_camera()
+        config = load_camera_config(self.config_path)
+        config["exposure_us"] = round(self.settings["exposure_us"], 1)
+        if self.settings["gain"] is not None:
+            config["gain"] = round(self.settings["gain"], 3)
+        if self.ratios is not None:
+            config["balance_ratio"] = {
+                channel: (round(value, 4) if self.settings["balance_is_float"] else round(value))
+                for channel, value in self.ratios.items()
+            }
+            config["colour_temperature_k"] = round(self.kelvin)
+        try:
+            save_camera_config(self.config_path, config)
+        except OSError:
+            logging.exception("Failed to save %s", self.config_path)
+            self.show_status("儲存失敗，詳見 operator_ui.log", error=True)
+            return False
+        logging.info("Saved camera settings: %s", config)
+        self.dirty = False
+        self.show_status(f"已儲存到 {self.config_path.name}")
+        return True
+
+    def on_close(self) -> None:
+        self.flush()
+        if self.dirty:
+            answer = messagebox.askyesnocancel("尚未儲存", "相機設定已變更，要儲存嗎？\n（選「否」會保留目前畫面設定，但下次開啟相機不會使用）", parent=self)
+            if answer is None:
+                return
+            if answer and not self.save():
+                return
+        for job in self.refresh_jobs:
+            self.after_cancel(job)
+        self.destroy()
