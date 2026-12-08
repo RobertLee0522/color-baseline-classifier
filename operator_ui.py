@@ -24,13 +24,15 @@ from PIL import Image, ImageGrab, ImageTk
 
 from camera_source import (
     AravisCamera,
+    FLAT_FIELD_FILENAME,
     CameraError,
     configure_camera_event_log,
     load_camera_config,
     render_live_frame,
+    restore_flat_field,
     save_capture,
 )
-from camera_settings_dialog import CameraSettingsDialog
+from camera_settings_dialog import CameraSettingsDialog, ToggleSwitch
 from color_classifier import (
     IMAGE_SUFFIXES,
     classify_frame,
@@ -44,7 +46,14 @@ from color_classifier import (
 )
 from color_ui import DATABASE_PATH, load_or_build_database
 from result_recorder import save_classification_record
-from sample_roi_editor import SampleRoiEditor, default_standard_roi, drag_roi, hit_test_rois
+from sample_roi_editor import (
+    SampleRoiEditor,
+    default_standard_roi,
+    drag_roi,
+    hit_test_rois,
+    is_symmetric,
+    make_symmetric,
+)
 from site_calibration import SITE_DATABASE_PATH, StandardCalibrationDialog, load_site_state, site_database_in_use
 
 
@@ -54,6 +63,7 @@ TEST_RECORDS_DIR = APP_DIR / "test_records"
 LOG_PATH = APP_DIR / "operator_ui.log"
 # Plain-language record of camera connects, disconnects and outages.
 CAMERA_EVENT_LOG_PATH = APP_DIR / "camera_events.log"
+FLAT_FIELD_PATH = APP_DIR / FLAT_FIELD_FILENAME
 CAPTURES_DIR = APP_DIR / "captures"
 CAMERA_CONFIG_PATH = APP_DIR / "camera_config.json"
 # Single reusable still of the live view, handed to the box editor so it can
@@ -101,6 +111,14 @@ def configure_logging() -> None:
     configure_camera_event_log(CAMERA_EVENT_LOG_PATH)
 
 
+def load_symmetric_state() -> bool:
+    """Whether A and B were last kept mirror-symmetric about the centre line."""
+    try:
+        return bool(json.loads(ROI_STATE_PATH.read_text(encoding="utf-8")).get("symmetric", False))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def load_roi_state() -> dict[str, tuple[float, float, float, float]]:
     """Load the last-remembered measurement box; fall back to the starting default."""
     if ROI_STATE_PATH.exists():
@@ -112,9 +130,15 @@ def load_roi_state() -> dict[str, tuple[float, float, float, float]]:
     return dict(DEFAULT_SAMPLE_ROIS)
 
 
-def save_roi_state(rois: dict[str, tuple[float, float, float, float]]) -> None:
-    """Persist the current measurement box so the next run starts from it."""
+def save_roi_state(rois: dict[str, tuple[float, float, float, float]], symmetric: bool | None = None) -> None:
+    """Persist the current measurement box so the next run starts from it.
+
+    `symmetric` None keeps the remembered 對稱框 setting.
+    """
+    if symmetric is None:
+        symmetric = load_symmetric_state()
     payload = {position: list(box) for position, box in rois.items()}
+    payload["symmetric"] = bool(symmetric)
     ROI_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -127,6 +151,7 @@ class OperatorApp(tk.Tk):
         self.configure(bg=PAGE_BG)
 
         self.sample_rois = load_roi_state()
+        self.symmetric_boxes = load_symmetric_state() and is_symmetric(self.sample_rois)
         self.current_image_path: Path | None = None
         self.current_result: dict | None = None
         self.preview_image: ImageTk.PhotoImage | None = None
@@ -269,6 +294,12 @@ class OperatorApp(tk.Tk):
         self.camera_settings_button.pack(side="left", padx=(24, 6))
         self.camera_settings_button.state(["disabled"])
         ttk.Button(batch_row, text="標準品校正", style="Skip.TButton", command=self.open_calibration).pack(side="left", padx=6)
+        symmetric_box = tk.Frame(batch_row, bg=PAGE_BG)
+        symmetric_box.pack(side="left", padx=(12, 6))
+        tk.Label(symmetric_box, text="對稱框", font=("Microsoft JhengHei UI", 11, "bold"), bg=PAGE_BG, fg="#123b55").pack(side="left", padx=(0, 6))
+        self.symmetric_switch = ToggleSwitch(symmetric_box, self.on_symmetric_switch, PAGE_BG)
+        self.symmetric_switch.pack(side="left")
+        self.symmetric_switch.set(self.symmetric_boxes)
 
         self.preview_filename_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 11, "bold"), fg=FILENAME_COLOUR, bg=PAGE_BG)
         self.preview_filename_label.pack(pady=(0, 2))
@@ -386,6 +417,32 @@ class OperatorApp(tk.Tk):
                         font=("Consolas", 9, "bold" if closest else "normal"),
                     )
 
+    def on_symmetric_switch(self, on: bool) -> None:
+        """Keep A and B mirror-symmetric about the picture's centre line while dragging."""
+        rois = self.sample_rois
+        if on:
+            try:
+                rois = make_symmetric(rois, "upper")  # B follows A
+            except ValueError:
+                try:
+                    rois = make_symmetric(rois, "lower")
+                except ValueError:
+                    messagebox.showwarning("對稱框", "A、B 框都跨過畫面中心線，無法對稱。\n請先把其中一個框移到中心線的一側。")
+                    return
+        self.symmetric_boxes = on
+        self.symmetric_switch.set(on)
+        try:
+            save_roi_state(rois, symmetric=on)
+        except OSError:
+            logging.exception("Failed to save the measurement boxes")
+        if rois is not self.sample_rois:
+            if self.camera_mode == "live":
+                self.sample_rois = rois
+                self.draw_live_picture()
+                self.measure_live(force=True)
+            else:
+                self.apply_rois(rois)
+
     def toggle_standard_box(self) -> None:
         rois = dict(self.sample_rois)
         if "standard" in rois:
@@ -497,7 +554,10 @@ class OperatorApp(tk.Tk):
             return
         self.camera = camera
         logging.info("Camera opened, streaming %s", camera.pixel_format)
+        flat_field_problem = restore_flat_field(camera, FLAT_FIELD_PATH)
         self.resume_live()
+        if flat_field_problem:
+            messagebox.showwarning("平場校正", f"{flat_field_problem}。\n請到「相機設定」重新建立平場參考。")
 
     def close_camera(self) -> None:
         self.close_camera_settings()
@@ -577,7 +637,7 @@ class OperatorApp(tk.Tk):
     def draw_live_picture(self) -> None:
         if self.live_frame_image is None:
             return
-        shown = render_live_frame(self.live_frame_image, self.sample_rois, LIVE_PREVIEW_SIZE)
+        shown = render_live_frame(self.live_frame_image, self.sample_rois, LIVE_PREVIEW_SIZE, centre_line=True)
         self.live_display_size = (shown.shape[1], shown.shape[0])
         self.preview_image = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)))
         self.preview_label.configure(image=self.preview_image, text="")
@@ -635,9 +695,11 @@ class OperatorApp(tk.Tk):
         moved = drag_roi(start_box, mode, corner, (event.x - start_x) / width, (event.y - start_y) / height)
         candidate = {**self.sample_rois, position: moved}
         try:
+            if self.symmetric_boxes and position in ("upper", "lower"):
+                candidate = make_symmetric(candidate, position)  # the other box mirrors this one
             validate_sample_band_rois(candidate)
         except ValueError:
-            return  # would overlap another box: stay where it was
+            return  # would overlap another box (or cross the centre line): stay where it was
         self.sample_rois = candidate
         self.draw_live_picture()
         self.measure_live()
@@ -919,7 +981,11 @@ class OperatorApp(tk.Tk):
 
     def apply_rois(self, rois: dict[str, tuple[float, float, float, float]]) -> None:
         self.sample_rois = rois
-        save_roi_state(rois)
+        if self.symmetric_boxes and not is_symmetric(rois):
+            # Boxes set in the box editor no longer mirror each other.
+            self.symmetric_boxes = False
+            self.symmetric_switch.set(False)
+        save_roi_state(rois, symmetric=self.symmetric_boxes)
         if self.current_image_path is None:
             return
         if self.camera_mode == "live":

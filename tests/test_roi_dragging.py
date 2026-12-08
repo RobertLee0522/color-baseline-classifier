@@ -55,5 +55,43 @@ class ClassifyFrameTests(unittest.TestCase):
         self.assertEqual(from_file, from_memory)
 
 
+
+class SymmetricBoxTests(unittest.TestCase):
+    def test_mirror_reflects_across_the_centre_line(self):
+        from sample_roi_editor import mirror_roi
+
+        mirrored = mirror_roi((0.55, 0.4, 0.65, 0.5))
+        for got, expected in zip(mirrored, (0.35, 0.4, 0.45, 0.5)):
+            self.assertAlmostEqual(got, expected)
+
+    def test_other_box_follows_the_anchor(self):
+        from sample_roi_editor import is_symmetric, make_symmetric
+
+        rois = {"upper": (0.55, 0.4, 0.65, 0.5), "lower": (0.1, 0.1, 0.2, 0.2), "standard": (0.8, 0.8, 0.9, 0.9)}
+        result = make_symmetric(rois, "upper")
+        self.assertTrue(is_symmetric(result))
+        self.assertEqual(result["standard"], rois["standard"])
+        self.assertEqual(make_symmetric(rois, "lower")["upper"][0], 0.8)
+
+    def test_box_across_the_centre_cannot_be_mirrored(self):
+        from sample_roi_editor import make_symmetric
+
+        with self.assertRaises(ValueError):
+            make_symmetric({"upper": (0.45, 0.4, 0.6, 0.5), "lower": (0.1, 0.1, 0.2, 0.2)}, "upper")
+
+
+class CentreLineTests(unittest.TestCase):
+    def test_live_picture_gets_a_vertical_centre_line(self):
+        import numpy as np
+
+        from camera_source import CENTRE_LINE_BGR, render_live_frame
+
+        frame = np.full((200, 300, 3), 128, np.uint8)
+        shown = render_live_frame(frame, {}, (300, 200), centre_line=True)
+        self.assertEqual(tuple(shown[2, 150]), CENTRE_LINE_BGR)
+        self.assertEqual(tuple(shown[2, 100]), (128, 128, 128))
+        self.assertEqual(tuple(render_live_frame(frame, {}, (300, 200))[2, 150]), (128, 128, 128))
+
+
 if __name__ == "__main__":
     unittest.main()
