@@ -62,6 +62,9 @@ CONFIG_DEFAULTS: dict = {
     # Flat-field (shading) correction on/off. The reference itself lives in
     # flat_field.npz next to the config.
     "flat_field": False,
+    # Colour-checker colour correction on/off; the fit lives in
+    # colour_correction.json next to the config.
+    "colour_correction": False,
 }
 
 # The 幀率 slider's range. A colour check needs only a few frames a second;

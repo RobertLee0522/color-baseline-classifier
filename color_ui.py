@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
+import colour_correction
 from band_detector import BandDetectorWindow
 from baseline_editor import BaselineEditor
 from sample_roi_editor import SampleRoiEditor
@@ -57,6 +58,8 @@ def database_needs_rebuild(database: dict | None) -> bool:
     database_names = {record["source"] for record in database.get("references", [])}
     if source_names != database_names:
         return True
+    if database.get("colour_correction") != colour_correction.stamp():
+        return True  # standards were measured with a different colour correction
     database_time = DATABASE_PATH.stat().st_mtime_ns
     return any(path.stat().st_mtime_ns > database_time for path in sources)
 

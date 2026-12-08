@@ -15,6 +15,8 @@ import cv2
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+import colour_correction
+
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 DEFAULT_ROI = (0.35, 0.35, 0.65, 0.65)
@@ -73,7 +75,10 @@ def lab_measurement(image: np.ndarray, roi: tuple[float, float, float, float]) -
     crop = image[round(y1 * height):round(y2 * height), round(x1 * width):round(x2 * width)]
     if crop.size == 0:
         raise ValueError("ROI does not contain pixels")
-    lab = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB).reshape(-1, 3)
+    if colour_correction.active() is not None:
+        lab = colour_correction.corrected_lab(crop)
+    else:
+        lab = cv2.cvtColor(crop.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB).reshape(-1, 3)
     median = np.median(lab, axis=0)
     distance = np.linalg.norm(lab - median, axis=1)
     clean = lab[distance <= np.quantile(distance, 0.85)]
@@ -890,6 +895,8 @@ def build_database(args: argparse.Namespace) -> int:
         "schema_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "colour_space": "CIE Lab (D65 / sRGB image conversion)",
+        # Created-at of the colour-checker correction the standards were measured with (None = off).
+        "colour_correction": colour_correction.stamp(),
         "comparison": "CIEDE2000 Delta E between the upper and lower block of each pair",
         "roi": list(args.roi),
         "standard_method": {
@@ -1072,11 +1079,15 @@ def classify_frame(
         "colour_check": nearest_standard_block(blocks[0]["lab"], database["references"]),
         "nearest": [{**item, "gap": round(item["gap"], 3)} for item in candidates[:5]],
         "band_comparison": band_comparison,
+        "colour_correction": colour_correction.stamp(),
+        "correction_mismatch": database.get("colour_correction") != colour_correction.stamp(),
     }
 
 
 def operator_hint(result: dict) -> str | None:
     """One-line warning for the operator screen; None when the result is clean."""
+    if result.get("correction_mismatch"):
+        return "⚠ 色彩校正與標準品建立時不同，請重新建立標準品"
     if result["confidence"] == "low" or result["weak_boundary"] or result["out_of_range"]:
         return "⚠ 建議重新拍攝確認"
     return None

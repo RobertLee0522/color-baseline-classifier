@@ -61,3 +61,4 @@ camera_config.json
 site_baseline/
 site_color_database.json
 site_calibration.json
+colour_correction.json
