@@ -480,7 +480,12 @@ def validate_block_rois(rois: dict[str, list[float] | tuple[float, ...]]) -> dic
         if len(values) != 4 or not (0 <= values[0] < values[2] <= 1 and 0 <= values[1] < values[3] <= 1):
             raise ValueError(f"Invalid {position} ROI in {ROI_CONFIG_FILENAME}")
         validated[position] = values
-    if validated["upper"][3] >= validated["lower"][1]:
+    # Side by side is as valid as stacked (it depends on how the camera is
+    # mounted); the two boxes only must not share pixels.
+    upper, lower = validated["upper"], validated["lower"]
+    overlap_width = min(upper[2], lower[2]) - max(upper[0], lower[0])
+    overlap_height = min(upper[3], lower[3]) - max(upper[1], lower[1])
+    if overlap_width > 0 and overlap_height > 0:
         raise ValueError("Upper and lower standard ROIs must not overlap")
     return validated
 
@@ -739,9 +744,14 @@ def make_record(
     configured_rois: dict[str, tuple[float, float, float, float]] | None = None,
 ) -> dict:
     image = read_image(path)
-    detected_split_y, split_score, detected_rois = standard_block_rois(image, sample_roi)
-    rois = configured_rois or detected_rois
-    split_y = (rois["upper"][3] + rois["lower"][1]) / 2 if configured_rois else detected_split_y
+    if configured_rois:
+        # Manual boxes win; boundary detection is not needed and may fail on
+        # photos framed differently from the factory references.
+        rois = configured_rois
+        split_y = (rois["upper"][3] + rois["lower"][1]) / 2
+        split_score = 0.0
+    else:
+        split_y, split_score, rois = standard_block_rois(image, sample_roi)
     blocks, pair_delta_e = measure_pair(image, rois)
     return {
         "label": path.stem,

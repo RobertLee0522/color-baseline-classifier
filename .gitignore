@@ -51,6 +51,7 @@ test_records/
 operator_roi_state.json
 operator_ui.log
 camera_events.log*
+flat_field.npz
 
 # Live camera captures and per-machine camera settings (generated / local)
 captures/

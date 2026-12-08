@@ -57,6 +57,30 @@ def default_standard_roi(rois: dict) -> tuple[float, float, float, float]:
     return corners[0]  # No free corner: placed anyway, user drags it clear.
 
 
+def mirror_roi(box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """The box reflected across the picture's vertical centre line (same size and height)."""
+    x1, y1, x2, y2 = box
+    return (1.0 - x2, y1, 1.0 - x1, y2)
+
+
+def make_symmetric(rois: dict, anchor: str) -> dict:
+    """A and B placed mirror-symmetric about the centre line, following the `anchor` box.
+
+    Light usually falls off evenly to both sides of the centre, so two boxes
+    at mirrored spots get the same light. Raises ValueError when the anchor
+    box crosses the centre line (its mirror would overlap it).
+    """
+    other = "lower" if anchor == "upper" else "upper"
+    result = {**rois, other: mirror_roi(rois[anchor])}
+    validate_sample_band_rois(result)
+    return result
+
+
+def is_symmetric(rois: dict, tolerance: float = 1e-6) -> bool:
+    mirrored = mirror_roi(rois["upper"])
+    return all(abs(a - b) <= tolerance for a, b in zip(mirrored, rois["lower"]))
+
+
 def drag_roi(
     start: tuple[float, float, float, float], mode: str, corner: str | None, dx: float, dy: float,
 ) -> tuple[float, float, float, float]:

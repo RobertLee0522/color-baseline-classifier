@@ -128,5 +128,20 @@ class SiteStateTests(unittest.TestCase):
             self.assertTrue(site_database_in_use(state, database_path))
 
 
+
+class StandardRoiLayoutTests(unittest.TestCase):
+    def test_side_by_side_boxes_are_accepted(self):
+        from color_classifier import validate_block_rois
+
+        boxes = {"upper": [0.54, 0.40, 0.61, 0.51], "lower": [0.39, 0.40, 0.47, 0.51]}
+        self.assertEqual(validate_block_rois(boxes)["lower"], (0.39, 0.40, 0.47, 0.51))
+
+    def test_overlapping_boxes_are_rejected(self):
+        from color_classifier import validate_block_rois
+
+        with self.assertRaises(ValueError):
+            validate_block_rois({"upper": [0.1, 0.1, 0.5, 0.5], "lower": [0.4, 0.4, 0.8, 0.8]})
+
+
 if __name__ == "__main__":
     unittest.main()

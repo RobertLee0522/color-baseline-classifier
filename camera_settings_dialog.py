@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engineer-facing window for tuning exposure, gain, frame rate and white balance live.
+"""Engineer-facing window for tuning exposure, gain, frame rate, white balance and flat-field correction live.
 
 Every change is sent to the camera straight away (after a short debounce) so
 its effect shows in the operator UI's live preview. Nothing is written to
@@ -19,13 +19,19 @@ from tkinter import messagebox, ttk
 from camera_source import (
     BALANCE_CHANNELS,
     COLOUR_TEMPERATURE_RANGE,
+    FLAT_FIELD_FILENAME,
+    FLAT_FIELD_FRAMES,
     FRAME_RATE_RANGE,
     REFERENCE_COLOUR_TEMPERATURE,
     AravisCamera,
     balance_for_temperature,
     base_for_temperature,
+    build_flat_field,
+    describe_flat_field,
     load_camera_config,
+    load_flat_field,
     save_camera_config,
+    save_flat_field,
 )
 
 
@@ -36,6 +42,8 @@ AUTO_REFRESH_DELAYS_MS = (800, 2000, 3500)
 # How often the measured (actually received) frame rate is refreshed.
 MEASURE_FPS_MS = 1000
 DEFAULT_FRAME_RATE_LIMIT = 10.0
+FLAT_FIELD_POLL_MS = 50
+FLAT_FIELD_TIMEOUT_S = 10.0
 
 PAGE_BG = "#f4f6f8"
 HEADER_BG = "#123b55"
@@ -43,6 +51,44 @@ ERROR_COLOUR = "#c23b2e"
 NOTE_COLOUR = "#657681"
 CHANNEL_NAMES = {"red": "紅 R", "green": "綠 G", "blue": "藍 B"}
 CHANNEL_COLOURS = {"red": "#b8322a", "green": "#2a7f3f", "blue": "#2a55b8"}
+
+
+class ToggleSwitch(tk.Canvas):
+    """An on/off slide switch (Tk has none): click anywhere on it to flip it."""
+
+    WIDTH, HEIGHT = 52, 26
+    ON_COLOUR, OFF_COLOUR, DISABLED_COLOUR = "#2a7f3f", "#aab4bb", "#dde3e7"
+
+    def __init__(self, master: tk.Misc, command, background: str) -> None:
+        super().__init__(master, width=self.WIDTH, height=self.HEIGHT, bg=background, highlightthickness=0, cursor="hand2")
+        self.command = command
+        self.on = False
+        self.enabled = True
+        self.bind("<Button-1>", self._clicked)
+        self._draw()
+
+    def set(self, on: bool) -> None:
+        self.on = bool(on)
+        self._draw()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self.configure(cursor="hand2" if enabled else "arrow")
+        self._draw()
+
+    def _clicked(self, _event) -> None:
+        if self.enabled:
+            self.command(not self.on)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        w, h, r = self.WIDTH, self.HEIGHT, self.HEIGHT / 2
+        fill = self.DISABLED_COLOUR if not self.enabled else (self.ON_COLOUR if self.on else self.OFF_COLOUR)
+        self.create_oval(1, 1, h - 1, h - 1, fill=fill, outline=fill)
+        self.create_oval(w - h + 1, 1, w - 1, h - 1, fill=fill, outline=fill)
+        self.create_rectangle(r, 1, w - r, h - 1, fill=fill, outline=fill)
+        knob_x = w - r if self.on else r
+        self.create_oval(knob_x - r + 3, 4, knob_x + r - 3, h - 4, fill="white", outline="white")
 
 
 def frame_rate_slider_range(bounds: tuple[float, float]) -> tuple[float, float]:
@@ -91,6 +137,8 @@ class CameraSettingsDialog(tk.Toplevel):
         self.dirty = False
         self.fps_job: str | None = None
         self.fps_sample: tuple[int, float] | None = None
+        self.flat_field_path = config_path.parent / FLAT_FIELD_FILENAME
+        self.flat_field_job: str | None = None
 
         self.settings = camera.read_settings()
         saved_kelvin = load_camera_config(config_path).get("colour_temperature_k")
@@ -107,8 +155,8 @@ class CameraSettingsDialog(tk.Toplevel):
         }
 
         self.title("相機參數設定")
-        self.geometry("620x790")
-        self.minsize(560, 740)
+        self.geometry("620x880")
+        self.minsize(560, 840)
         self.configure(bg=PAGE_BG)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -246,6 +294,28 @@ class CameraSettingsDialog(tk.Toplevel):
             ).grid(row=row, column=1, sticky="w", padx=8)
             row += 1
 
+        # Flat-field correction
+        row = self.section(body, row, "平場校正")
+        tk.Label(body, text="補正照明不均", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG).grid(row=row, column=0, sticky="w")
+        switch_row = tk.Frame(body, bg=PAGE_BG)
+        switch_row.grid(row=row, column=1, sticky="w", padx=8)
+        self.flat_field_switch = ToggleSwitch(switch_row, self.on_flat_field_switch, PAGE_BG)
+        self.flat_field_switch.pack(side="left")
+        self.flat_field_state_label = tk.Label(switch_row, text="", font=("Microsoft JhengHei UI", 10, "bold"), bg=PAGE_BG)
+        self.flat_field_state_label.pack(side="left", padx=(8, 0))
+        self.flat_field_button = ttk.Button(body, text="建立平場參考", command=self.on_build_flat_field)
+        self.flat_field_button.grid(row=row, column=2, sticky="e")
+        row += 1
+        self.flat_field_info_label = tk.Label(body, text="", font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR)
+        self.flat_field_info_label.grid(row=row, column=1, columnspan=2, sticky="w", padx=8)
+        row += 1
+        tk.Label(
+            body, text="建立參考：放一張均勻的白卡或灰卡蓋滿整個畫面（不反光、不過曝），再按「建立平場參考」。\n開關平場校正或重建參考後，請重拍標準品，否則標準品與檢測的條件不一致。",
+            font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR, justify="left",
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        row += 1
+        self.show_flat_field()
+
         self.status_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR)
         self.status_label.pack(pady=(0, 4))
 
@@ -375,6 +445,99 @@ class CameraSettingsDialog(tk.Toplevel):
         self.settings["frame_rate"] = fps
         self.frame_rate_value_label.configure(text=f"{fps:.0f} fps")
         self.queue("frame_rate", fps)
+
+    # ---- flat field --------------------------------------------------
+
+    def saved_flat_field(self):
+        """The reference on disk, or None (missing or unreadable)."""
+        if not self.flat_field_path.exists():
+            return None
+        try:
+            return load_flat_field(self.flat_field_path)
+        except (OSError, ValueError, KeyError):
+            logging.exception("Failed to read %s", self.flat_field_path)
+            return None
+
+    def show_flat_field(self) -> None:
+        active = self.camera.flat_field
+        saved = active or self.saved_flat_field()
+        self.flat_field_switch.set(active is not None)
+        self.flat_field_switch.set_enabled(saved is not None)
+        self.flat_field_state_label.configure(
+            text="開" if active is not None else "關", fg="#2a7f3f" if active is not None else NOTE_COLOUR,
+        )
+        if saved is None:
+            self.flat_field_info_label.configure(text="尚未建立平場參考，開關無法使用")
+        else:
+            warning = "（覆蓋率偏低，白卡可能沒有蓋滿畫面）" if saved.coverage < 0.9 else ""
+            self.flat_field_info_label.configure(text=f"參考{describe_flat_field(saved)}{warning}")
+
+    def on_flat_field_switch(self, on: bool) -> None:
+        flat_field = self.saved_flat_field() if on else None
+        if on and flat_field is None:
+            self.show_status("找不到平場參考，請先建立", error=True)
+            self.show_flat_field()
+            return
+        self.camera.set_flat_field(flat_field)
+        self.remember_flat_field(on)
+        self.show_flat_field()
+        self.show_status("平場校正已開啟，請重拍標準品" if on else "平場校正已關閉，請重拍標準品")
+
+    def remember_flat_field(self, on: bool) -> None:
+        """The switch takes effect and is saved at once: it is not a value to tune and revert."""
+        config = load_camera_config(self.config_path)
+        config["flat_field"] = bool(on)
+        try:
+            save_camera_config(self.config_path, config)
+        except OSError:
+            logging.exception("Failed to save %s", self.config_path)
+            self.show_status("儲存失敗，詳見 operator_ui.log", error=True)
+
+    def on_build_flat_field(self) -> None:
+        if self.flat_field_job is not None:
+            return
+        if not messagebox.askokcancel(
+            "建立平場參考", "請確認白卡或灰卡已蓋滿整個畫面、光源已開啟，且不要移動。\n\n要開始拍攝平場參考嗎？", parent=self,
+        ):
+            return
+        self.flat_field_button.state(["disabled"])
+        self.show_status("拍攝平場參考中，請勿移動白卡…")
+        self.collect_flat_field_frames([], -1, time.monotonic())
+
+    def collect_flat_field_frames(self, frames: list, last_number: int, started: float) -> None:
+        """Gather distinct uncorrected frames without blocking the window."""
+        self.flat_field_job = None
+        frame = self.camera.latest()
+        if frame is not None and frame.number != last_number and frame.raw is not None:
+            frames.append(frame.raw)
+            last_number = frame.number
+        if len(frames) >= FLAT_FIELD_FRAMES:
+            self.finish_flat_field(frames)
+            return
+        if time.monotonic() - started > FLAT_FIELD_TIMEOUT_S:
+            self.flat_field_button.state(["!disabled"])
+            self.show_status("相機沒有送出足夠的影像，無法建立平場參考", error=True)
+            return
+        self.flat_field_job = self.after(FLAT_FIELD_POLL_MS, lambda: self.collect_flat_field_frames(frames, last_number, started))
+
+    def finish_flat_field(self, frames: list) -> None:
+        self.flat_field_button.state(["!disabled"])
+        try:
+            flat_field = build_flat_field(frames)
+        except ValueError as exc:
+            self.show_status(str(exc), error=True)
+            return
+        try:
+            save_flat_field(self.flat_field_path, flat_field)
+        except OSError:
+            logging.exception("Failed to save %s", self.flat_field_path)
+            self.show_status("平場參考儲存失敗，詳見 operator_ui.log", error=True)
+            return
+        logging.info("Built flat-field reference: %s", describe_flat_field(flat_field))
+        self.camera.set_flat_field(flat_field)
+        self.remember_flat_field(True)
+        self.show_flat_field()
+        self.show_status("平場參考已建立並開啟，請拿開白卡並重拍標準品")
 
     def on_kelvin_slider(self, value: str) -> None:
         if self.updating or float(value) == self.kelvin:
@@ -540,4 +703,7 @@ class CameraSettingsDialog(tk.Toplevel):
         if self.fps_job is not None:
             self.after_cancel(self.fps_job)
             self.fps_job = None
+        if self.flat_field_job is not None:
+            self.after_cancel(self.flat_field_job)
+            self.flat_field_job = None
         self.destroy()

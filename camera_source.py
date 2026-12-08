@@ -59,6 +59,9 @@ CONFIG_DEFAULTS: dict = {
     # What the 色溫 slider showed when the settings were saved. Informational:
     # balance_ratio already includes it, it only lets the slider start there.
     "colour_temperature_k": None,
+    # Flat-field (shading) correction on/off. The reference itself lives in
+    # flat_field.npz next to the config.
+    "flat_field": False,
 }
 
 # The 幀率 slider's range. A colour check needs only a few frames a second;
@@ -120,6 +123,7 @@ def render_live_frame(
     frame: np.ndarray,
     rois: dict[str, tuple[float, float, float, float]],
     max_size: tuple[int, int],
+    centre_line: bool = False,
 ) -> np.ndarray:
     """A copy of the frame, shrunk to fit max_size, with the measurement boxes drawn on it.
 
@@ -134,6 +138,8 @@ def render_live_frame(
     else:
         shown = frame.copy()
     shown_height, shown_width = shown.shape[:2]
+    if centre_line:
+        draw_centre_line(shown)
     for position, (x1, y1, x2, y2) in rois.items():
         colour = ROI_COLOURS_BGR.get(position, (255, 255, 255))
         left, top = round(x1 * shown_width), round(y1 * shown_height)
@@ -143,6 +149,23 @@ def render_live_frame(
         for x, y in ((left, top), (right, top), (left, bottom), (right, bottom)):
             cv2.rectangle(shown, (x - 4, y - 4), (x + 4, y + 4), colour, -1)
     return shown
+
+
+CENTRE_LINE_BGR = (0, 215, 255)
+
+
+def draw_centre_line(image: np.ndarray, dash: int = 10, gap: int = 6) -> None:
+    """A dashed vertical line through the middle of the picture (drawn in place).
+
+    Lining the card up on it, and placing A and B mirror-symmetric about it,
+    gives both boxes the same light.
+    """
+    height, width = image.shape[:2]
+    x = width // 2
+    for top in range(0, height, dash + gap):
+        bottom = min(top + dash, height - 1)
+        cv2.line(image, (x, top), (x, bottom), (0, 0, 0), 3)  # dark edge keeps it visible on white
+        cv2.line(image, (x, top), (x, bottom), CENTRE_LINE_BGR, 1)
 
 
 def save_capture(frame: np.ndarray, directory: Path) -> Path:
@@ -365,10 +388,106 @@ class StreamHealth:
         )
 
 
+# ---- flat-field (shading) correction ----------------------------------
+#
+# Uneven lighting and lens fall-off make one uniform card read brighter in
+# the middle than at the sides, which shows up as a colour difference between
+# two boxes that sit on the same colour. A flat field is a photo of a
+# uniform white/grey card filling the view; dividing every frame by its
+# (smoothed, centre-normalised) brightness evens the picture out.
+
+FLAT_FIELD_FILENAME = "flat_field.npz"
+FLAT_FIELD_FRAMES = 8              # frames averaged into one reference (beats sensor noise)
+FLAT_FIELD_DOWNSCALE = 8           # the shading is smooth; a small map is enough and loads fast
+FLAT_FIELD_GAIN_LIMITS = (0.5, 2.5)
+FLAT_FIELD_MAX_CLIPPED = 0.005     # share of over-exposed pixels a reference may have
+FLAT_FIELD_MIN_LEVEL = 30          # centre brightness (0-255) a reference must reach
+
+
+class FlatField(NamedTuple):
+    gain: np.ndarray                 # float32, small (downscaled) H x W x 3 multiplier map
+    frame_size: tuple[int, int]      # (width, height) of the frames it was built from
+    created_at: str                  # local time, ISO format
+    coverage: float                  # share of the view lit at least half as bright as the centre
+
+
+def build_flat_field(frames: list[np.ndarray]) -> FlatField:
+    """Turn photos of a uniform card into a per-pixel, per-channel gain map.
+
+    The gain brings every part of the view to the brightness and colour of
+    the centre, so the centre (where the white balance was set) is unchanged.
+    """
+    if not frames:
+        raise ValueError("沒有影像可以建立平場參考")
+    mean = np.mean(np.stack([frame.astype(np.float32) for frame in frames]), axis=0)
+    height, width = mean.shape[:2]
+    clipped = float(np.mean(np.max(mean, axis=2) >= 250))
+    if clipped > FLAT_FIELD_MAX_CLIPPED:
+        raise ValueError(f"參考影像有 {clipped:.1%} 過曝，請降低曝光或光源亮度後再建立")
+
+    small = cv2.resize(mean, (max(1, width // FLAT_FIELD_DOWNSCALE), max(1, height // FLAT_FIELD_DOWNSCALE)), interpolation=cv2.INTER_AREA)
+    # Smooth away the card's texture and dust: only the slow shading should remain.
+    smooth = cv2.GaussianBlur(small, (0, 0), max(small.shape[:2]) / 40)
+    small_height, small_width = smooth.shape[:2]
+    centre = smooth[int(small_height * 0.4):int(small_height * 0.6) + 1, int(small_width * 0.4):int(small_width * 0.6) + 1]
+    target = np.median(centre.reshape(-1, 3), axis=0)
+    if float(target.min()) < FLAT_FIELD_MIN_LEVEL:
+        raise ValueError("參考影像中央太暗，請確認白卡在畫面中且光源已開啟")
+
+    coverage = float(np.mean(np.min(smooth / target, axis=2) >= 0.5))
+    gain = np.clip(target / np.maximum(smooth, 1.0), *FLAT_FIELD_GAIN_LIMITS).astype(np.float32)
+    return FlatField(gain, (width, height), datetime.now().isoformat(timespec="seconds"), coverage)
+
+
+def save_flat_field(path: Path, flat_field: FlatField) -> None:
+    with open(path, "wb") as handle:  # a file handle stops numpy from renaming the file
+        np.savez(
+            handle, gain=flat_field.gain, frame_size=np.array(flat_field.frame_size),
+            created_at=np.array(flat_field.created_at), coverage=np.array(flat_field.coverage),
+        )
+
+
+def load_flat_field(path: Path) -> FlatField:
+    with np.load(path, allow_pickle=False) as data:
+        gain = data["gain"].astype(np.float32)
+        if gain.ndim != 3 or gain.shape[2] != 3:
+            raise ValueError(f"{path} is not a flat-field reference")
+        return FlatField(gain, tuple(int(v) for v in data["frame_size"]), str(data["created_at"]), float(data["coverage"]))
+
+
+def flat_field_gain_map(flat_field: FlatField, width: int, height: int) -> np.ndarray:
+    """The gain map at full frame size (smooth, so linear upscaling is exact enough)."""
+    return cv2.resize(flat_field.gain, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def apply_flat_field(image: np.ndarray, gain_map: np.ndarray) -> np.ndarray:
+    """A corrected copy of a BGR frame (about 20 ms for 2200x2048 on a Raspberry Pi 5)."""
+    return cv2.multiply(image, gain_map, dtype=cv2.CV_8U)
+
+
+def describe_flat_field(flat_field: FlatField) -> str:
+    created = flat_field.created_at.replace("T", " ")[:16]
+    return f"建立於 {created}，白卡覆蓋率 {flat_field.coverage:.0%}"
+
+
+def restore_flat_field(camera: "AravisCamera", path: Path) -> str | None:
+    """Switch the saved flat field on if the config asks for it. Returns a problem to show, or None."""
+    if not camera.config.get("flat_field"):
+        return None
+    try:
+        camera.set_flat_field(load_flat_field(path))
+    except (OSError, ValueError, KeyError) as exc:
+        logging.exception("Could not load the flat-field reference %s", path)
+        camera_events.warning("平場校正設定為開啟，但無法讀取參考檔 %s（%s），本次未補正", Path(path).name, exc)
+        return "平場校正參考檔無法讀取，本次未補正"
+    return None
+
+
 class Frame(NamedTuple):
     number: int          # increases with every new frame, so a poller can skip ones it has shown
-    image: np.ndarray    # BGR, never modified after publication
+    image: np.ndarray    # BGR (flat-field corrected when that is on), never modified after publication
     received_at: float   # time.monotonic()
+    raw: np.ndarray | None = None  # the frame before flat-field correction
 
 
 class AravisCamera:
@@ -395,6 +514,7 @@ class AravisCamera:
         self._number = 0
         self._health: StreamHealth | None = None
         self._control_lost = False
+        self._flat_field: FlatField | None = None
 
     def open(self) -> None:
         try:
@@ -642,6 +762,18 @@ class AravisCamera:
             raise CameraError("This camera has no frame-rate control")
         self._write_frame_rate(camera, fps)
 
+    @property
+    def flat_field(self) -> FlatField | None:
+        return self._flat_field
+
+    def set_flat_field(self, flat_field: FlatField | None) -> None:
+        """Correct every following frame with this flat field (None = no correction)."""
+        self._flat_field = flat_field  # one reference swap: the grab thread sees old or new, never half
+        if flat_field is None:
+            camera_events.info("平場校正：關閉")
+        else:
+            camera_events.info("平場校正：開啟（%s）", describe_flat_field(flat_field))
+
     def received_frame_count(self) -> int:
         """How many good frames have arrived since opening (for measuring the real frame rate)."""
         with self._lock:
@@ -670,18 +802,28 @@ class AravisCamera:
         # Everything is passed in rather than read from self: close() clears
         # the attributes while this thread may still be finishing a frame.
         health = self._health
+        gain_key, gain_map = None, None
         while not self._stop.is_set():
             buffer = stream.timeout_pop_buffer(self.POP_TIMEOUT_US)
             if buffer is not None:
                 try:
                     status = buffer.get_status()
                     if status == aravis.BufferStatus.SUCCESS:
-                        image = frame_to_bgr(
+                        raw = frame_to_bgr(
                             buffer.get_data(), buffer.get_image_width(), buffer.get_image_height(), pixel_format,
                         )
+                        image = raw
+                        flat_field = self._flat_field
+                        if flat_field is not None:
+                            key = (id(flat_field), raw.shape[1], raw.shape[0])
+                            if key != gain_key:
+                                if flat_field.frame_size != (raw.shape[1], raw.shape[0]):
+                                    logging.warning("Flat field built at %s, frames are %sx%s; scaling it", flat_field.frame_size, raw.shape[1], raw.shape[0])
+                                gain_key, gain_map = key, flat_field_gain_map(flat_field, raw.shape[1], raw.shape[0])
+                            image = apply_flat_field(raw, gain_map)
                         with self._lock:
                             self._number += 1
-                            self._frame = Frame(self._number, image, time.monotonic())
+                            self._frame = Frame(self._number, image, time.monotonic(), raw)
                         health.frame_ok(time.monotonic())
                     else:
                         health.frame_bad(getattr(status, "value_nick", str(status)), time.monotonic())
