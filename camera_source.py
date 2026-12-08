@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import cv2
 import numpy as np
@@ -51,12 +54,16 @@ CONFIG_DEFAULTS: dict = {
     "pixel_format": None,  # e.g. "BayerRG8"; None = best colour format offered
     "exposure_us": None,   # fixed exposure in microseconds; None = leave as the camera has it
     "gain": None,          # fixed gain; None = leave as the camera has it
-    "frame_rate": None,    # frames per second; None = leave as the camera has it
+    "frame_rate": None,    # frames per second the camera is limited to; None = no limit (as fast as it can)
     "balance_ratio": None,  # {"red": .., "green": .., "blue": ..}; None = leave as the camera has it
     # What the 色溫 slider showed when the settings were saved. Informational:
     # balance_ratio already includes it, it only lets the slider start there.
     "colour_temperature_k": None,
 }
+
+# The 幀率 slider's range. A colour check needs only a few frames a second;
+# fewer frames also means less load on the GigE link.
+FRAME_RATE_RANGE = (1.0, 30.0)
 
 BALANCE_CHANNELS = ("red", "green", "blue")
 _BALANCE_SELECTORS = {"red": "Red", "green": "Green", "blue": "Blue"}
@@ -222,6 +229,142 @@ def load_camera_config(path: Path) -> dict:
     return config
 
 
+# ---- camera event log -------------------------------------------------
+#
+# A separate, plain-language log of what happened to the camera connection
+# (opened, frames stopped, frames came back, control lost, closed), so a
+# disconnect on the line can be explained afterwards without reading
+# tracebacks. Records also reach the main application log.
+
+camera_events = logging.getLogger("camera_events")
+
+# Aravis buffer status nick -> what it means for the operator.
+BUFFER_STATUS_TEXT = {
+    "timeout": "逾時",
+    "missing-packets": "封包遺失",
+    "wrong-packet-id": "封包順序錯誤",
+    "size-mismatch": "大小不符",
+    "filling": "未收完",
+    "aborted": "被中止",
+    "cleared": "被清除",
+    "payload-not-supported": "格式無法解讀",
+    "unknown": "未知錯誤",
+    "convert-failed": "無法轉換",
+}
+
+
+def configure_camera_event_log(path: Path, max_bytes: int = 1_000_000, backups: int = 5) -> None:
+    """Write camera events to `path` (rotated, so it never grows without bound)."""
+    target = str(Path(path).resolve())
+    for handler in camera_events.handlers:
+        if isinstance(handler, RotatingFileHandler) and handler.baseFilename == target:
+            return
+    handler = RotatingFileHandler(target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    camera_events.addHandler(handler)
+    camera_events.setLevel(logging.INFO)
+
+
+def describe_bad_frames(counts: Counter) -> str:
+    if not counts:
+        return "無"
+    return "、".join(f"{BUFFER_STATUS_TEXT.get(status, status)} {count} 張" for status, count in counts.most_common())
+
+
+def describe_network_links(net_dir: Path = Path("/sys/class/net")) -> str:
+    """Cable state of the wired interfaces, e.g. 'eth0 已連線' or 'eth0 網路線未連接'."""
+    parts = []
+    try:
+        names = sorted(name for name in os.listdir(net_dir) if name.startswith(("eth", "en")))
+    except OSError:
+        return "網路介面狀態無法讀取"
+    for name in names:
+        try:
+            carrier = (net_dir / name / "carrier").read_text().strip()
+        except OSError:  # reading carrier fails while the interface is down
+            carrier = "0"
+        parts.append(f"{name} {'已連線' if carrier == '1' else '網路線未連接'}")
+    return "，".join(parts) if parts else "找不到有線網路介面"
+
+
+def _format_duration(seconds: float) -> str:
+    seconds = int(round(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours} 小時 {minutes} 分 {secs} 秒"
+    if minutes:
+        return f"{minutes} 分 {secs} 秒"
+    return f"{secs} 秒"
+
+
+class StreamHealth:
+    """Watches the stream from the grab thread and writes outages to the camera event log.
+
+    Pure bookkeeping on monotonic timestamps, so it can be tested without a camera.
+    """
+
+    STALL_SECONDS = 3.0      # no complete frame for this long = the stream has stopped
+    SUMMARY_SECONDS = 60.0   # how often incomplete frames and ongoing outages are reported
+
+    def __init__(self, now: float, diagnostics: Callable[[], str] = lambda: "") -> None:
+        self.diagnostics = diagnostics
+        self.opened_at = now
+        self.last_good = now
+        self.stalled = False
+        self.good = 0
+        self.bad: Counter = Counter()
+        self.window_bad: Counter = Counter()
+        self.window_start = now
+        self.bad_since_good: Counter = Counter()
+        self.outages = 0
+        self.outage_seconds = 0.0
+
+    def frame_ok(self, now: float) -> None:
+        self.good += 1
+        if self.stalled:
+            gap = now - self.last_good
+            self.stalled = False
+            self.outage_seconds += gap
+            camera_events.info("影像恢復：中斷 %s後重新收到影像", _format_duration(gap))
+        self.last_good = now
+        self.bad_since_good.clear()
+
+    def frame_bad(self, status: str, now: float) -> None:
+        self.bad[status] += 1
+        self.window_bad[status] += 1
+        self.bad_since_good[status] += 1
+
+    def tick(self, now: float) -> None:
+        silent = now - self.last_good
+        if not self.stalled and silent > self.STALL_SECONDS:
+            self.stalled = True
+            self.outages += 1
+            last_at = (datetime.now() - timedelta(seconds=silent)).strftime("%H:%M:%S")
+            camera_events.warning(
+                "影像中斷：已 %s沒有收到完整影像（最後一張在 %s）。這段期間的異常影像：%s。%s",
+                _format_duration(silent), last_at, describe_bad_frames(self.bad_since_good), self.diagnostics(),
+            )
+        if now - self.window_start >= self.SUMMARY_SECONDS:
+            if self.stalled:
+                camera_events.warning("影像仍中斷：已持續 %s。%s", _format_duration(silent), self.diagnostics())
+            elif self.window_bad:
+                camera_events.warning(
+                    "過去 %s 有 %d 張影像不完整：%s（偶發可忽略，持續出現請檢查網路線與網卡）",
+                    _format_duration(now - self.window_start), sum(self.window_bad.values()),
+                    describe_bad_frames(self.window_bad),
+                )
+            self.window_bad.clear()
+            self.window_start = now
+
+    def summary(self, now: float) -> str:
+        outage = self.outage_seconds + (now - self.last_good if self.stalled else 0.0)
+        return (
+            f"本次連線 {_format_duration(now - self.opened_at)}，收到 {self.good} 張影像，"
+            f"不完整 {sum(self.bad.values())} 張，中斷 {self.outages} 次共 {_format_duration(outage)}"
+        )
+
+
 class Frame(NamedTuple):
     number: int          # increases with every new frame, so a poller can skip ones it has shown
     image: np.ndarray    # BGR, never modified after publication
@@ -233,6 +376,11 @@ class AravisCamera:
 
     BUFFER_COUNT = 8
     POP_TIMEOUT_US = 200_000
+    # Kernel receive buffer for the GigE stream socket. Aravis' default (about
+    # one frame) overflows on a Raspberry Pi 5 at full rate: thousands of
+    # packets a second then have to be re-sent. 32 MB brought that to zero.
+    # The kernel caps it at net.core.rmem_max (set in /etc/sysctl.d/60-aravis-gige.conf).
+    SOCKET_BUFFER_BYTES = 32 * 1024 * 1024
 
     def __init__(self, config: dict | None = None) -> None:
         self.config = {**CONFIG_DEFAULTS, **(config or {})}
@@ -245,6 +393,8 @@ class AravisCamera:
         self._lock = threading.Lock()
         self._frame: Frame | None = None
         self._number = 0
+        self._health: StreamHealth | None = None
+        self._control_lost = False
 
     def open(self) -> None:
         try:
@@ -262,22 +412,84 @@ class AravisCamera:
             self._camera = Aravis.Camera.new(self.config["camera"])
             self._configure(self._camera, Aravis)
             self._stream = self._camera.create_stream(None, None)
+            self._tune_stream(self._stream, Aravis)
             payload = self._camera.get_payload()
             for _ in range(self.BUFFER_COUNT):
                 self._stream.push_buffer(Aravis.Buffer.new_allocate(payload))
             self._camera.start_acquisition()
-        except CameraError:
+        except CameraError as exc:
+            camera_events.error("無法開啟相機：%s。%s", exc, describe_network_links())
             self.close()
             raise
         except Exception as exc:
+            camera_events.error("無法開啟相機：%s。%s", exc, describe_network_links())
             self.close()
             raise CameraError(f"Could not open the camera: {exc}") from exc
 
+        self._watch_control(self._camera)
+        camera_events.info("相機已開啟：%s，格式 %s", self._describe_camera(self._camera), self.pixel_format)
+        self._control_lost = False
+        self._health = StreamHealth(time.monotonic(), self._diagnostics)
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._grab_loop, args=(Aravis, self._stream, self.pixel_format), name="aravis-grab", daemon=True,
         )
         self._thread.start()
+
+    def _tune_stream(self, stream, aravis) -> None:
+        if not isinstance(stream, aravis.GvStream):
+            return
+        try:
+            stream.set_property("socket-buffer", aravis.GvStreamSocketBuffer.FIXED)
+            stream.set_property("socket-buffer-size", self.SOCKET_BUFFER_BYTES)
+        except Exception:
+            logging.exception("Could not enlarge the camera stream's socket buffer")
+
+    def _watch_control(self, camera) -> None:
+        """Log the GigE heartbeat failing: after that the camera stops listening to us."""
+        try:
+            camera.get_device().connect("control-lost", self._on_control_lost)
+        except Exception:
+            logging.exception("Could not watch the camera for control loss")
+
+    def _on_control_lost(self, *_args) -> None:
+        # Called from an Aravis thread.
+        self._control_lost = True
+        camera_events.error(
+            "相機控制連線中斷（心跳逾時）：相機已不再接受本程式控制，請按「關閉相機」後重新開啟。%s",
+            describe_network_links(),
+        )
+
+    @staticmethod
+    def _describe_camera(camera) -> str:
+        parts = []
+        for label, getter in (("型號", "get_model_name"), ("序號", "get_device_serial_number")):
+            try:
+                parts.append(f"{label} {getattr(camera, getter)()}")
+            except Exception:
+                pass
+        try:
+            parts.append(f"IP {camera.get_device().get_device_address().to_string()}")
+        except Exception:
+            pass
+        return "，".join(parts) or "未知相機"
+
+    def _diagnostics(self) -> str:
+        """Context written next to an outage. Runs on the grab thread: no camera feature access here."""
+        parts = [describe_network_links(), "相機控制：" + ("已失去（心跳逾時）" if self._control_lost else "正常")]
+        stream = self._stream
+        if stream is not None:
+            try:
+                completed, failures, underruns = self._aravis.Stream.get_statistics(stream)
+                parts.append(f"串流統計：完成 {completed}、失敗 {failures}、緩衝不足 {underruns}")
+            except Exception:
+                pass
+            try:
+                resent, missing = self._aravis.GvStream.get_statistics(stream)
+                parts.append(f"重送封包 {resent}、遺失封包 {missing}")
+            except Exception:
+                pass
+        return "；".join(parts)
 
     def _configure(self, camera, aravis) -> None:
         available = self._available_pixel_formats(camera)
@@ -311,13 +523,16 @@ class AravisCamera:
         # Only touch exposure/gain when the config pins them: colour readings
         # need them fixed, but silently overriding a tuned camera would be worse.
         if self.config["exposure_us"] is not None:
-            camera.set_exposure_time_auto(aravis.Auto.OFF)
+            self._auto_off(camera, "ExposureAuto")
             camera.set_exposure_time(float(self.config["exposure_us"]))
         if self.config["gain"] is not None:
-            camera.set_gain_auto(aravis.Auto.OFF)
+            self._auto_off(camera, "GainAuto")
             camera.set_gain(float(self.config["gain"]))
-        if self.config["frame_rate"] is not None:
-            camera.set_frame_rate(float(self.config["frame_rate"]))
+        if camera.is_frame_rate_available():
+            try:
+                self._write_frame_rate(camera, self.config["frame_rate"])
+            except Exception:
+                logging.exception("Could not apply the frame-rate setting")
         if self.config["balance_ratio"] and self._balance_available(camera):
             self._write_balance_ratios(camera, self.config["balance_ratio"])
 
@@ -329,6 +544,17 @@ class AravisCamera:
         return self._camera
 
     @staticmethod
+    def _auto_off(camera, feature: str) -> None:
+        """Switch an automatic mode (ExposureAuto, GainAuto, ...) off, writing only if it is not already off.
+
+        Some cameras (Hikvision-based ones among them) refuse writes to these
+        features while streaming, even when the value would not change. Skipping
+        the redundant write keeps manual adjustment working on them.
+        """
+        if camera.is_feature_available(feature) and camera.get_string(feature) != "Off":
+            camera.set_string(feature, "Off")
+
+    @staticmethod
     def _balance_available(camera) -> bool:
         return camera.is_feature_available("BalanceRatio") and camera.is_feature_available("BalanceRatioSelector")
 
@@ -336,8 +562,7 @@ class AravisCamera:
         return isinstance(camera.get_device().get_feature(name), self._aravis.GcFloat)
 
     def _write_balance_ratios(self, camera, ratios: dict) -> None:
-        if camera.is_feature_available("BalanceWhiteAuto"):
-            camera.set_string("BalanceWhiteAuto", "Off")
+        self._auto_off(camera, "BalanceWhiteAuto")
         is_float = self._is_float_feature(camera, "BalanceRatio")
         low, high = camera.get_float_bounds("BalanceRatio") if is_float else camera.get_integer_bounds("BalanceRatio")
         for channel in BALANCE_CHANNELS:
@@ -349,6 +574,15 @@ class AravisCamera:
                 camera.set_float("BalanceRatio", value)
             else:
                 camera.set_integer("BalanceRatio", round(value))
+
+    @staticmethod
+    def _write_frame_rate(camera, fps: float | None) -> None:
+        """Limit the camera to `fps` frames a second; None lets it run as fast as it can."""
+        if fps is None:
+            camera.set_frame_rate_enable(False)
+            return
+        low, high = camera.get_frame_rate_bounds()
+        camera.set_frame_rate(min(max(float(fps), low), high))  # also switches the limit on
 
     def read_settings(self) -> dict:
         """Current exposure, gain and white balance, with the ranges the camera allows."""
@@ -363,7 +597,17 @@ class AravisCamera:
             "balance_bounds": None,
             "balance_is_float": False,
             "balance_auto_available": camera.is_feature_available("BalanceWhiteAuto"),
+            "frame_rate": None,
+            "frame_rate_bounds": None,
+            "frame_rate_limited": False,
         }
+        if camera.is_frame_rate_available():
+            settings["frame_rate"] = camera.get_frame_rate()
+            settings["frame_rate_bounds"] = tuple(camera.get_frame_rate_bounds())
+            try:
+                settings["frame_rate_limited"] = bool(camera.get_frame_rate_enable())
+            except Exception:  # no enable switch: a set rate always applies
+                settings["frame_rate_limited"] = True
         if camera.is_gain_available():
             settings["gain"] = camera.get_gain()
             settings["gain_bounds"] = tuple(camera.get_gain_bounds())
@@ -382,15 +626,26 @@ class AravisCamera:
 
     def set_exposure(self, exposure_us: float) -> None:
         camera = self._require_camera()
-        camera.set_exposure_time_auto(self._aravis.Auto.OFF)
+        self._auto_off(camera, "ExposureAuto")
         low, high = camera.get_exposure_time_bounds()
         camera.set_exposure_time(min(max(float(exposure_us), low), high))
 
     def set_gain(self, gain: float) -> None:
         camera = self._require_camera()
-        camera.set_gain_auto(self._aravis.Auto.OFF)
+        self._auto_off(camera, "GainAuto")
         low, high = camera.get_gain_bounds()
         camera.set_gain(min(max(float(gain), low), high))
+
+    def set_frame_rate(self, fps: float | None) -> None:
+        camera = self._require_camera()
+        if not camera.is_frame_rate_available():
+            raise CameraError("This camera has no frame-rate control")
+        self._write_frame_rate(camera, fps)
+
+    def received_frame_count(self) -> int:
+        """How many good frames have arrived since opening (for measuring the real frame rate)."""
+        with self._lock:
+            return self._number
 
     def set_balance_ratios(self, ratios: dict) -> None:
         camera = self._require_camera()
@@ -414,24 +669,33 @@ class AravisCamera:
     def _grab_loop(self, aravis, stream, pixel_format: str) -> None:
         # Everything is passed in rather than read from self: close() clears
         # the attributes while this thread may still be finishing a frame.
+        health = self._health
         while not self._stop.is_set():
             buffer = stream.timeout_pop_buffer(self.POP_TIMEOUT_US)
-            if buffer is None:
-                continue
+            if buffer is not None:
+                try:
+                    status = buffer.get_status()
+                    if status == aravis.BufferStatus.SUCCESS:
+                        image = frame_to_bgr(
+                            buffer.get_data(), buffer.get_image_width(), buffer.get_image_height(), pixel_format,
+                        )
+                        with self._lock:
+                            self._number += 1
+                            self._frame = Frame(self._number, image, time.monotonic())
+                        health.frame_ok(time.monotonic())
+                    else:
+                        health.frame_bad(getattr(status, "value_nick", str(status)), time.monotonic())
+                except Exception:
+                    # One bad frame must not end the stream; a camera that only
+                    # ever produces bad frames shows up as a stale preview instead.
+                    logging.exception("Dropped an unusable camera frame")
+                    health.frame_bad("convert-failed", time.monotonic())
+                finally:
+                    stream.push_buffer(buffer)
             try:
-                if buffer.get_status() == aravis.BufferStatus.SUCCESS:
-                    image = frame_to_bgr(
-                        buffer.get_data(), buffer.get_image_width(), buffer.get_image_height(), pixel_format,
-                    )
-                    with self._lock:
-                        self._number += 1
-                        self._frame = Frame(self._number, image, time.monotonic())
+                health.tick(time.monotonic())
             except Exception:
-                # One bad frame must not end the stream; a camera that only
-                # ever produces bad frames shows up as a stale preview instead.
-                logging.exception("Dropped an unusable camera frame")
-            finally:
-                stream.push_buffer(buffer)
+                logging.exception("Camera health check failed")
 
     def latest(self) -> Frame | None:
         with self._lock:
@@ -442,6 +706,9 @@ class AravisCamera:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._health is not None:
+            camera_events.info("相機已關閉：%s", self._health.summary(time.monotonic()))
+            self._health = None
         if self._camera is not None:
             try:
                 self._camera.stop_acquisition()

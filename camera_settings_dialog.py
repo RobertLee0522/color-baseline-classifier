@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engineer-facing window for tuning exposure, gain and white balance live.
+"""Engineer-facing window for tuning exposure, gain, frame rate and white balance live.
 
 Every change is sent to the camera straight away (after a short debounce) so
 its effect shows in the operator UI's live preview. Nothing is written to
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -18,6 +19,7 @@ from tkinter import messagebox, ttk
 from camera_source import (
     BALANCE_CHANNELS,
     COLOUR_TEMPERATURE_RANGE,
+    FRAME_RATE_RANGE,
     REFERENCE_COLOUR_TEMPERATURE,
     AravisCamera,
     balance_for_temperature,
@@ -31,6 +33,9 @@ EXPOSURE_SLIDER_STEPS = 1000
 APPLY_DELAY_MS = 150
 # The camera's one-shot auto modes need a few frames to settle.
 AUTO_REFRESH_DELAYS_MS = (800, 2000, 3500)
+# How often the measured (actually received) frame rate is refreshed.
+MEASURE_FPS_MS = 1000
+DEFAULT_FRAME_RATE_LIMIT = 10.0
 
 PAGE_BG = "#f4f6f8"
 HEADER_BG = "#123b55"
@@ -38,6 +43,20 @@ ERROR_COLOUR = "#c23b2e"
 NOTE_COLOUR = "#657681"
 CHANNEL_NAMES = {"red": "紅 R", "green": "綠 G", "blue": "藍 B"}
 CHANNEL_COLOURS = {"red": "#b8322a", "green": "#2a7f3f", "blue": "#2a55b8"}
+
+
+def frame_rate_slider_range(bounds: tuple[float, float]) -> tuple[float, float]:
+    """The 幀率 slider's ends: FRAME_RATE_RANGE, narrowed to what the camera allows."""
+    low = max(FRAME_RATE_RANGE[0], bounds[0])
+    high = min(FRAME_RATE_RANGE[1], bounds[1])
+    return (low, max(low, high))
+
+
+def measured_fps(previous: tuple[int, float] | None, current: tuple[int, float]) -> float | None:
+    """Frames per second between two (frame count, monotonic time) samples."""
+    if previous is None or current[1] <= previous[1]:
+        return None
+    return max(current[0] - previous[0], 0) / (current[1] - previous[1])
 
 
 def exposure_from_position(position: float, bounds: tuple[float, float]) -> float:
@@ -70,6 +89,8 @@ class CameraSettingsDialog(tk.Toplevel):
         # that matches what is already set.
         self.updating = False
         self.dirty = False
+        self.fps_job: str | None = None
+        self.fps_sample: tuple[int, float] | None = None
 
         self.settings = camera.read_settings()
         saved_kelvin = load_camera_config(config_path).get("colour_temperature_k")
@@ -81,16 +102,19 @@ class CameraSettingsDialog(tk.Toplevel):
             "gain": self.settings["gain"],
             "balance_ratio": dict(self.ratios) if self.ratios else None,
             "kelvin": self.kelvin,
+            "frame_rate": self.settings["frame_rate"],
+            "frame_rate_limited": self.settings["frame_rate_limited"],
         }
 
         self.title("相機參數設定")
-        self.geometry("620x650")
-        self.minsize(560, 620)
+        self.geometry("620x790")
+        self.minsize(560, 740)
         self.configure(bg=PAGE_BG)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.create_layout()
         self.show_values()
+        self.measure_frame_rate()
 
     # ---- layout ------------------------------------------------------
 
@@ -141,6 +165,34 @@ class CameraSettingsDialog(tk.Toplevel):
                 showvalue=False, command=self.on_gain_slider, bg=PAGE_BG, highlightthickness=0,
             )
             self.gain_scale.grid(row=row, column=1, sticky="ew", padx=8)
+        else:
+            tk.Label(body, text="此相機不支援", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR).grid(row=row, column=1, sticky="w", padx=8)
+        row += 1
+
+        # Frame rate
+        row = self.section(body, row, "幀率")
+        self.frame_rate_scale = None
+        self.frame_rate_limit_var = tk.BooleanVar(value=False)
+        self.frame_rate_value_label = tk.Label(body, text="", font=("Consolas", 10), bg=PAGE_BG, width=10, anchor="e")
+        self.measured_fps_label = tk.Label(body, text="", font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR)
+        if self.settings["frame_rate_bounds"] is not None:
+            ttk.Checkbutton(
+                body, text="限制幀率", variable=self.frame_rate_limit_var, command=self.on_frame_rate_limit,
+            ).grid(row=row, column=0, sticky="w")
+            low, high = frame_rate_slider_range(self.settings["frame_rate_bounds"])
+            self.frame_rate_scale = tk.Scale(
+                body, from_=low, to=high, resolution=1, orient="horizontal", showvalue=False,
+                command=self.on_frame_rate_slider, bg=PAGE_BG, highlightthickness=0,
+            )
+            self.frame_rate_scale.grid(row=row, column=1, sticky="ew", padx=8)
+            self.frame_rate_value_label.grid(row=row, column=2, sticky="e")
+            row += 1
+            self.measured_fps_label.grid(row=row, column=1, sticky="w", padx=8)
+            row += 1
+            tk.Label(
+                body, text="預覽與檢測每秒 5～10 張就夠用；降低幀率可減輕網路負擔、減少斷線。\n曝光時間越長，相機能達到的最高幀率越低。",
+                font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR, justify="left",
+            ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 2))
         else:
             tk.Label(body, text="此相機不支援", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR).grid(row=row, column=1, sticky="w", padx=8)
         row += 1
@@ -222,12 +274,38 @@ class CameraSettingsDialog(tk.Toplevel):
             if self.gain_scale is not None and self.settings["gain"] is not None:
                 self.gain_scale.set(self.settings["gain"])
                 self.gain_value_label.configure(text=f"{self.settings['gain']:.2f}")
+            if self.frame_rate_scale is not None:
+                self.show_frame_rate()
             if self.kelvin_scale is not None:
                 self.kelvin_scale.set(self.kelvin)
                 self.kelvin_label.configure(text=f"{self.kelvin:.0f} K")
                 self.show_ratios()
         finally:
             self.updating = False
+
+    def show_frame_rate(self) -> None:
+        limited = bool(self.settings["frame_rate_limited"])
+        self.frame_rate_limit_var.set(limited)
+        if self.settings["frame_rate"] is not None:
+            self.frame_rate_scale.set(round(self.settings["frame_rate"]))
+        self.frame_rate_scale.configure(state="normal" if limited else "disabled")
+        self.frame_rate_value_label.configure(
+            text=f"{self.settings['frame_rate']:.0f} fps" if limited and self.settings["frame_rate"] is not None else "不限制",
+        )
+
+    def measure_frame_rate(self) -> None:
+        """Show how many frames a second really arrive (the network can deliver fewer than set)."""
+        self.fps_job = None
+        try:
+            sample = (self.camera.received_frame_count(), time.monotonic())
+        except Exception:
+            logging.exception("Failed to count received frames")
+            return
+        fps = measured_fps(self.fps_sample, sample)
+        self.fps_sample = sample
+        if fps is not None:
+            self.measured_fps_label.configure(text=f"實際收到：每秒 {fps:.1f} 張")
+        self.fps_job = self.after(MEASURE_FPS_MS, self.measure_frame_rate)
 
     def show_ratios(self) -> None:
         for channel, scale in self.balance_scales.items():
@@ -270,6 +348,33 @@ class CameraSettingsDialog(tk.Toplevel):
         self.settings["gain"] = gain
         self.gain_value_label.configure(text=f"{gain:.2f}")
         self.queue("gain", gain)
+
+    def on_frame_rate_limit(self) -> None:
+        limited = bool(self.frame_rate_limit_var.get())
+        if self.updating or limited == bool(self.settings["frame_rate_limited"]):
+            return
+        self.settings["frame_rate_limited"] = limited
+        if limited:
+            # Start from a light load rather than whatever the camera ran free at.
+            low, high = frame_rate_slider_range(self.settings["frame_rate_bounds"])
+            current = self.settings["frame_rate"] or DEFAULT_FRAME_RATE_LIMIT
+            self.settings["frame_rate"] = float(min(max(round(min(current, DEFAULT_FRAME_RATE_LIMIT)), low), high))
+        self.updating = True
+        try:
+            self.show_frame_rate()
+        finally:
+            self.updating = False
+        self.queue("frame_rate", self.settings["frame_rate"] if limited else None)
+
+    def on_frame_rate_slider(self, value: str) -> None:
+        fps = float(value)
+        if self.updating or not self.settings["frame_rate_limited"] or (
+            self.settings["frame_rate"] is not None and round(self.settings["frame_rate"]) == round(fps)
+        ):
+            return
+        self.settings["frame_rate"] = fps
+        self.frame_rate_value_label.configure(text=f"{fps:.0f} fps")
+        self.queue("frame_rate", fps)
 
     def on_kelvin_slider(self, value: str) -> None:
         if self.updating or float(value) == self.kelvin:
@@ -330,6 +435,7 @@ class CameraSettingsDialog(tk.Toplevel):
             "exposure_us": self.camera.set_exposure,
             "gain": self.camera.set_gain,
             "balance_ratio": self.camera.set_balance_ratios,
+            "frame_rate": self.camera.set_frame_rate,
         }
         ok = all([self.call(setters[key], value) for key, value in pending.items()])
         if pending and ok:
@@ -378,6 +484,10 @@ class CameraSettingsDialog(tk.Toplevel):
         if self.initial["gain"] is not None:
             self.settings["gain"] = self.initial["gain"]
             self.pending["gain"] = self.initial["gain"]
+        if self.settings["frame_rate_bounds"] is not None:
+            self.settings["frame_rate"] = self.initial["frame_rate"]
+            self.settings["frame_rate_limited"] = self.initial["frame_rate_limited"]
+            self.pending["frame_rate"] = self.initial["frame_rate"] if self.initial["frame_rate_limited"] else None
         if self.initial["balance_ratio"] is not None:
             self.ratios = dict(self.initial["balance_ratio"])
             self.kelvin = self.initial["kelvin"]
@@ -397,6 +507,9 @@ class CameraSettingsDialog(tk.Toplevel):
         config["exposure_us"] = round(self.settings["exposure_us"], 1)
         if self.settings["gain"] is not None:
             config["gain"] = round(self.settings["gain"], 3)
+        if self.settings["frame_rate_bounds"] is not None:
+            limited = self.settings["frame_rate_limited"] and self.settings["frame_rate"] is not None
+            config["frame_rate"] = round(self.settings["frame_rate"], 1) if limited else None
         if self.ratios is not None:
             config["balance_ratio"] = {
                 channel: (round(value, 4) if self.settings["balance_is_float"] else round(value))
@@ -424,4 +537,7 @@ class CameraSettingsDialog(tk.Toplevel):
                 return
         for job in self.refresh_jobs:
             self.after_cancel(job)
+        if self.fps_job is not None:
+            self.after_cancel(self.fps_job)
+            self.fps_job = None
         self.destroy()
