@@ -33,6 +33,7 @@ from camera_source import (
     save_capture,
 )
 from camera_settings_dialog import CameraSettingsDialog, ToggleSwitch
+from colour_correction import COLOUR_CORRECTION_FILENAME, restore_colour_correction, stamp as colour_correction_stamp
 from color_classifier import (
     IMAGE_SUFFIXES,
     classify_frame,
@@ -54,7 +55,14 @@ from sample_roi_editor import (
     is_symmetric,
     make_symmetric,
 )
-from site_calibration import SITE_DATABASE_PATH, StandardCalibrationDialog, load_site_state, site_database_in_use
+from site_calibration import (
+    SITE_DATABASE_PATH,
+    SITE_DIR,
+    StandardCalibrationDialog,
+    build_site_database,
+    load_site_state,
+    site_database_in_use,
+)
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -64,6 +72,7 @@ LOG_PATH = APP_DIR / "operator_ui.log"
 # Plain-language record of camera connects, disconnects and outages.
 CAMERA_EVENT_LOG_PATH = APP_DIR / "camera_events.log"
 FLAT_FIELD_PATH = APP_DIR / FLAT_FIELD_FILENAME
+COLOUR_CORRECTION_PATH = APP_DIR / COLOUR_CORRECTION_FILENAME
 CAPTURES_DIR = APP_DIR / "captures"
 CAMERA_CONFIG_PATH = APP_DIR / "camera_config.json"
 # Single reusable still of the live view, handed to the box editor so it can
@@ -187,8 +196,14 @@ class OperatorApp(tk.Tk):
         # can safely call draw_scale() before load_database() has run.
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        # Before any standard is measured: the correction changes every Lab value.
+        correction_problem = restore_colour_correction(
+            bool(load_camera_config(CAMERA_CONFIG_PATH).get("colour_correction")), COLOUR_CORRECTION_PATH,
+        )
         self.create_layout()
         self.database = self.load_database()
+        if correction_problem:
+            self.after_idle(lambda: messagebox.showwarning("色彩校正", f"{correction_problem}。\n請到「相機設定」重新拍攝色卡校正。"))
         self.after_idle(lambda: self.draw_scale(self.current_result))
         self.after_idle(lambda: self.show_standard_comparison(self.current_result))
 
@@ -199,6 +214,11 @@ class OperatorApp(tk.Tk):
             state = load_site_state()
             if site_database_in_use(state):
                 database = json.loads(SITE_DATABASE_PATH.read_text(encoding="utf-8"))
+                if database.get("colour_correction") != colour_correction_stamp():
+                    # The site photos are kept, so re-measuring them with the
+                    # current colour correction is all a switch needs.
+                    logging.info("Colour correction changed; re-measuring the site standards")
+                    database = build_site_database(SITE_DIR, SITE_DATABASE_PATH)
                 self.database_path = SITE_DATABASE_PATH
                 self.standards_label.configure(text=f"標準：現場校正（{state['built_at'] or ''}）", fg="#1f8a4c")
             else:
@@ -778,7 +798,9 @@ class OperatorApp(tk.Tk):
             # Tuning only makes sense while watching the live picture.
             self.resume_live()
         try:
-            self.camera_settings = CameraSettingsDialog(self, self.camera, CAMERA_CONFIG_PATH)
+            self.camera_settings = CameraSettingsDialog(
+                self, self.camera, CAMERA_CONFIG_PATH, on_colour_correction=self.reload_database,
+            )
         except Exception:
             logging.exception("Failed to open the camera settings")
             messagebox.showerror("無法讀取相機設定", "無法讀取相機參數，請聯絡工程人員。")

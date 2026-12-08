@@ -33,6 +33,15 @@ from camera_source import (
     save_camera_config,
     save_flat_field,
 )
+import colour_correction
+from colour_chart_dialog import ColourChartDialog, fit_quality_note
+from colour_correction import (
+    COLOUR_CORRECTION_FILENAME,
+    describe_colour_correction,
+    load_colour_correction,
+    save_colour_correction,
+    settings_drift,
+)
 
 
 EXPOSURE_SLIDER_STEPS = 1000
@@ -44,6 +53,8 @@ MEASURE_FPS_MS = 1000
 DEFAULT_FRAME_RATE_LIMIT = 10.0
 FLAT_FIELD_POLL_MS = 50
 FLAT_FIELD_TIMEOUT_S = 10.0
+# A measured chart (24 Lab values) next to the config replaces the published ones.
+CHART_REFERENCE_FILENAME = "colour_chart_reference.json"
 
 PAGE_BG = "#f4f6f8"
 HEADER_BG = "#123b55"
@@ -123,10 +134,15 @@ def position_from_exposure(exposure_us: float, bounds: tuple[float, float]) -> f
 
 
 class CameraSettingsDialog(tk.Toplevel):
-    def __init__(self, master: tk.Misc, camera: AravisCamera, config_path: Path) -> None:
+    def __init__(self, master: tk.Misc, camera: AravisCamera, config_path: Path, on_colour_correction=None) -> None:
         super().__init__(master)
         self.camera = camera
         self.config_path = config_path
+        # Called after the colour correction is switched or rebuilt, so the
+        # standards can be re-measured with it.
+        self.on_colour_correction = on_colour_correction
+        self.colour_correction_path = config_path.parent / COLOUR_CORRECTION_FILENAME
+        self.chart_dialog: ColourChartDialog | None = None
         self.pending: dict[str, object] = {}
         self.apply_job: str | None = None
         self.refresh_jobs: list[str] = []
@@ -155,8 +171,8 @@ class CameraSettingsDialog(tk.Toplevel):
         }
 
         self.title("相機參數設定")
-        self.geometry("620x880")
-        self.minsize(560, 840)
+        self.geometry("620x990")
+        self.minsize(560, 940)
         self.configure(bg=PAGE_BG)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -315,6 +331,28 @@ class CameraSettingsDialog(tk.Toplevel):
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(2, 0))
         row += 1
         self.show_flat_field()
+
+        # Colour-checker correction
+        row = self.section(body, row, "色彩校正")
+        tk.Label(body, text="色卡校正", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG).grid(row=row, column=0, sticky="w")
+        switch_row = tk.Frame(body, bg=PAGE_BG)
+        switch_row.grid(row=row, column=1, sticky="w", padx=8)
+        self.correction_switch = ToggleSwitch(switch_row, self.on_correction_switch, PAGE_BG)
+        self.correction_switch.pack(side="left")
+        self.correction_state_label = tk.Label(switch_row, text="", font=("Microsoft JhengHei UI", 10, "bold"), bg=PAGE_BG)
+        self.correction_state_label.pack(side="left", padx=(8, 0))
+        self.correction_button = ttk.Button(body, text="拍攝色卡校正", command=self.on_shoot_chart)
+        self.correction_button.grid(row=row, column=2, sticky="e")
+        row += 1
+        self.correction_info_label = tk.Label(body, text="", font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR, justify="left")
+        self.correction_info_label.grid(row=row, column=1, columnspan=2, sticky="w", padx=8)
+        row += 1
+        tk.Label(
+            body, text="先調好曝光、白平衡並儲存，再把 24 色標準色卡放在樣品位置拍攝。\n之後改曝光、增益或白平衡，都要重拍色卡。標準品會自動重新量測，不必重拍。",
+            font=("Microsoft JhengHei UI", 9), bg=PAGE_BG, fg=NOTE_COLOUR, justify="left",
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        row += 1
+        self.show_colour_correction()
 
         self.status_label = tk.Label(self, text="", font=("Microsoft JhengHei UI", 10), bg=PAGE_BG, fg=NOTE_COLOUR)
         self.status_label.pack(pady=(0, 4))
@@ -539,6 +577,93 @@ class CameraSettingsDialog(tk.Toplevel):
         self.show_flat_field()
         self.show_status("平場參考已建立並開啟，請拿開白卡並重拍標準品")
 
+    # ---- colour correction ---------------------------------------------
+
+    def saved_colour_correction(self):
+        if not self.colour_correction_path.exists():
+            return None
+        try:
+            return load_colour_correction(self.colour_correction_path)
+        except (OSError, ValueError, KeyError, TypeError):
+            logging.exception("Failed to read %s", self.colour_correction_path)
+            return None
+
+    def show_colour_correction(self) -> None:
+        active = colour_correction.active()
+        saved = active or self.saved_colour_correction()
+        self.correction_switch.set(active is not None)
+        self.correction_switch.set_enabled(saved is not None)
+        self.correction_state_label.configure(
+            text="開" if active is not None else "關", fg="#2a7f3f" if active is not None else NOTE_COLOUR,
+        )
+        if saved is None:
+            self.correction_info_label.configure(text="尚未拍攝色卡，開關無法使用", fg=NOTE_COLOUR)
+            return
+        text = f"校正{describe_colour_correction(saved)}"
+        drift = settings_drift(saved, {**self.settings, "balance_ratio": self.ratios})
+        if drift:
+            text += f"\n目前{'、'.join(drift)}與拍色卡時不同，請重拍色卡"
+        self.correction_info_label.configure(text=text, fg=ERROR_COLOUR if drift else NOTE_COLOUR)
+
+    def on_correction_switch(self, on: bool) -> None:
+        correction = self.saved_colour_correction() if on else None
+        if on and correction is None:
+            self.show_status("找不到色彩校正檔，請先拍攝色卡", error=True)
+            self.show_colour_correction()
+            return
+        self.apply_colour_correction(correction)
+        self.show_status("色彩校正已開啟，標準品已重新量測" if on else "色彩校正已關閉，標準品已重新量測")
+
+    def apply_colour_correction(self, correction) -> None:
+        colour_correction.set_active(correction)
+        config = load_camera_config(self.config_path)
+        config["colour_correction"] = correction is not None
+        try:
+            save_camera_config(self.config_path, config)
+        except OSError:
+            logging.exception("Failed to save %s", self.config_path)
+            self.show_status("儲存失敗，詳見 operator_ui.log", error=True)
+        self.show_colour_correction()
+        if self.on_colour_correction is not None:
+            self.config(cursor="watch")
+            self.update_idletasks()
+            try:
+                self.on_colour_correction()
+            finally:
+                self.config(cursor="")
+
+    def on_shoot_chart(self) -> None:
+        if self.chart_dialog is not None and self.chart_dialog.winfo_exists():
+            self.chart_dialog.lift()
+            return
+        frame = self.camera.latest()
+        if frame is None:
+            self.show_status("相機沒有影像，無法拍攝色卡", error=True)
+            return
+        if self.dirty:
+            self.show_status("請先按「儲存設定」，色卡校正要配合儲存後的曝光與白平衡", error=True)
+            return
+        self.settings = self.camera.read_settings()
+        self.chart_dialog = ColourChartDialog(
+            self, frame.image.copy(), self.settings, self.finish_colour_correction,
+            self.config_path.parent / CHART_REFERENCE_FILENAME,
+        )
+
+    def finish_colour_correction(self, correction) -> None:
+        self.chart_dialog = None
+        try:
+            save_colour_correction(self.colour_correction_path, correction)
+        except OSError:
+            logging.exception("Failed to save %s", self.colour_correction_path)
+            self.show_status("色彩校正儲存失敗，詳見 operator_ui.log", error=True)
+            return
+        self.apply_colour_correction(correction)
+        note = fit_quality_note(correction)
+        if note:
+            self.show_status(note, error=True)
+        else:
+            self.show_status("色彩校正已建立並開啟，標準品已重新量測")
+
     def on_kelvin_slider(self, value: str) -> None:
         if self.updating or float(value) == self.kelvin:
             return
@@ -687,6 +812,7 @@ class CameraSettingsDialog(tk.Toplevel):
             return False
         logging.info("Saved camera settings: %s", config)
         self.dirty = False
+        self.show_colour_correction()
         self.show_status(f"已儲存到 {self.config_path.name}")
         return True
 
