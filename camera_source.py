@@ -281,9 +281,28 @@ class AravisCamera:
 
     def _configure(self, camera, aravis) -> None:
         available = self._available_pixel_formats(camera)
-        self.pixel_format = choose_pixel_format(available, self.config["pixel_format"])
+        try:
+            self.pixel_format = choose_pixel_format(available, self.config["pixel_format"])
+        except CameraError:
+            if not self.config["pixel_format"]:
+                raise
+            # A saved format from a previous camera must not stop a newly fitted one from streaming.
+            logging.warning(
+                "Saved pixel format %s is not offered by this camera; choosing automatically", self.config["pixel_format"],
+            )
+            self.pixel_format = choose_pixel_format(available)
         camera.set_pixel_format_from_string(self.pixel_format)
         camera.set_acquisition_mode(aravis.AcquisitionMode.CONTINUOUS)
+
+        # Free-run: a camera left in hardware-trigger mode would wait forever for a pulse
+        # and the preview would never get a frame.
+        if camera.is_feature_available("TriggerMode"):
+            camera.clear_triggers()
+
+        # Hikvision-based cameras ship with "HB" compression on: frames then arrive as a
+        # vendor-encoded payload only their own SDK can decode, so Aravis gets nothing usable.
+        if camera.is_feature_available("ImageCompressionMode"):
+            camera.set_string("ImageCompressionMode", "Off")
 
         # GigE cameras drop frames or stay black until the packet size fits the link.
         if camera.is_gv_device():
