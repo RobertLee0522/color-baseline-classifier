@@ -25,6 +25,7 @@ from PIL import Image, ImageGrab, ImageTk
 from camera_source import (
     AravisCamera,
     CameraError,
+    configure_camera_event_log,
     load_camera_config,
     render_live_frame,
     save_capture,
@@ -51,6 +52,8 @@ APP_DIR = Path(__file__).resolve().parent
 ROI_STATE_PATH = APP_DIR / "operator_roi_state.json"
 TEST_RECORDS_DIR = APP_DIR / "test_records"
 LOG_PATH = APP_DIR / "operator_ui.log"
+# Plain-language record of camera connects, disconnects and outages.
+CAMERA_EVENT_LOG_PATH = APP_DIR / "camera_events.log"
 CAPTURES_DIR = APP_DIR / "captures"
 CAMERA_CONFIG_PATH = APP_DIR / "camera_config.json"
 # Single reusable still of the live view, handed to the box editor so it can
@@ -95,6 +98,7 @@ def configure_logging() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
+    configure_camera_event_log(CAMERA_EVENT_LOG_PATH)
 
 
 def load_roi_state() -> dict[str, tuple[float, float, float, float]]:

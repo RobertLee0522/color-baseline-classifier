@@ -25,5 +25,21 @@ class ExposureSliderTests(unittest.TestCase):
         self.assertAlmostEqual(position_from_exposure(5e6, BOUNDS), EXPOSURE_SLIDER_STEPS)
 
 
+
+class FrameRateHelperTests(unittest.TestCase):
+    def test_slider_range_is_narrowed_to_the_camera(self):
+        from camera_settings_dialog import frame_rate_slider_range
+
+        self.assertEqual(frame_rate_slider_range((0.1, 100000.0)), (1.0, 30.0))
+        self.assertEqual(frame_rate_slider_range((2.0, 12.0)), (2.0, 12.0))
+
+    def test_measured_fps(self):
+        from camera_settings_dialog import measured_fps
+
+        self.assertIsNone(measured_fps(None, (10, 1.0)))
+        self.assertAlmostEqual(measured_fps((10, 1.0), (30, 3.0)), 10.0)
+        self.assertIsNone(measured_fps((10, 1.0), (12, 1.0)))
+
+
 if __name__ == "__main__":
     unittest.main()
